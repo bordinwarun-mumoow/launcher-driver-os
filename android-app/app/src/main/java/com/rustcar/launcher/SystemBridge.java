@@ -87,6 +87,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -1073,6 +1074,53 @@ public final class SystemBridge {
         launcherAppsCallbackRegistered = false;
     }
 
+    /**
+     * Adds every launcher icon of one package. The activity that a plain package launch opens keeps the bare
+     * package name as its id (so saved slots stay valid); any further icon gets a "package/activity" id.
+     * Head units often ship one APK with several icons, e.g. CarPlay, Android Auto and AirPlay on iMotor.
+     */
+    private static void addLauncherEntries(
+            PackageManager pm, String pkg, List<LauncherActivityInfo> infos, HashMap<String, AppEntry> found) {
+        ComponentName main = null;
+        if (infos.size() > 1) {
+            try {
+                Intent li = pm.getLaunchIntentForPackage(pkg);
+                if (li != null) main = li.getComponent();
+            } catch (Throwable ignored) {}
+        }
+        LauncherActivityInfo first = infos.get(0);
+        for (LauncherActivityInfo info : infos) {
+            if (info.getComponentName().equals(main)) {
+                first = info;
+                break;
+            }
+        }
+        HashSet<String> labels = new HashSet<>();
+        String lbl = launcherLabel(first.getLabel(), pkg);
+        labels.add(lbl);
+        boolean isSys = (first.getApplicationInfo().flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        found.put(pkg, new AppEntry(pkg, lbl, isSys));
+        for (LauncherActivityInfo info : infos) {
+            if (info == first) continue;
+            String extraLbl = launcherLabel(info.getLabel(), pkg);
+            if (!labels.add(extraLbl)) continue; // alias of an icon already listed
+            String id = pkg + "/" + info.getComponentName().getClassName();
+            found.put(id, new AppEntry(id, extraLbl, isSys));
+        }
+    }
+
+    private static String launcherLabel(CharSequence label, String fallback) {
+        String s = label != null ? label.toString().trim() : "";
+        return s.isEmpty() ? fallback : s;
+    }
+
+    /** Returns the activity of a "package/activity" app id, or null for a plain package name. */
+    private static ComponentName componentOf(String appId) {
+        int slash = appId.indexOf('/');
+        if (slash <= 0 || slash == appId.length() - 1) return null;
+        return new ComponentName(appId.substring(0, slash), appId.substring(slash + 1));
+    }
+
     public void loadInstalledAppsAsync() {
         bgExec.execute(() -> {
             PackageManager pm = appCtx.getPackageManager();
@@ -1084,15 +1132,20 @@ public final class SystemBridge {
                 try {
                     List<LauncherActivityInfo> laList = launcherApps.getActivityList(null, Process.myUserHandle());
                     if (laList != null) {
+                        HashMap<String, List<LauncherActivityInfo>> byPkg = new HashMap<>();
                         for (LauncherActivityInfo info : laList) {
                             if (info == null || info.getApplicationInfo() == null) continue;
                             String pkg = info.getApplicationInfo().packageName;
-                            if (pkg == null || pkg.equals(selfPkg) || found.containsKey(pkg)) continue;
-                            CharSequence lblCs = info.getLabel();
-                            String lbl = lblCs != null ? lblCs.toString().trim() : pkg;
-                            if (lbl.isEmpty()) lbl = pkg;
-                            boolean isSys = (info.getApplicationInfo().flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                            found.put(pkg, new AppEntry(pkg, lbl, isSys));
+                            if (pkg == null || pkg.equals(selfPkg)) continue;
+                            List<LauncherActivityInfo> group = byPkg.get(pkg);
+                            if (group == null) {
+                                group = new ArrayList<>();
+                                byPkg.put(pkg, group);
+                            }
+                            group.add(info);
+                        }
+                        for (Map.Entry<String, List<LauncherActivityInfo>> e : byPkg.entrySet()) {
+                            addLauncherEntries(pm, e.getKey(), e.getValue(), found);
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -1211,14 +1264,19 @@ public final class SystemBridge {
                 try {
                     PackageManager pm = appCtx.getPackageManager();
                     Drawable d = null;
+                    ComponentName comp = componentOf(pkg);
                     try {
-                        Intent li = pm.getLaunchIntentForPackage(pkg);
-                        if (li != null && li.getComponent() != null) {
-                            d = pm.getActivityIcon(li.getComponent());
+                        if (comp != null) {
+                            d = pm.getActivityIcon(comp);
+                        } else {
+                            Intent li = pm.getLaunchIntentForPackage(pkg);
+                            if (li != null && li.getComponent() != null) {
+                                d = pm.getActivityIcon(li.getComponent());
+                            }
                         }
                     } catch (Throwable ignored) {}
                     if (d == null) {
-                        d = pm.getApplicationIcon(pkg);
+                        d = pm.getApplicationIcon(comp != null ? comp.getPackageName() : pkg);
                     }
                     Bitmap bmp = drawableToSmallBitmap(d, 192);
                     if (bmp != null) {
@@ -1259,6 +1317,16 @@ public final class SystemBridge {
     public boolean launchPackage(String pkg) {
         if (pkg == null || pkg.isEmpty()) return false;
         clearAccWakeGuard();
+        ComponentName comp = componentOf(pkg);
+        if (comp != null) {
+            try {
+                Intent i = Intent.makeMainActivity(comp);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                appCtx.startActivity(i);
+                return true;
+            } catch (Throwable ignored) {}
+            pkg = comp.getPackageName(); // activity gone after a firmware update: open the app itself
+        }
         try {
             PackageManager pm = appCtx.getPackageManager();
             Intent i = pm.getLaunchIntentForPackage(pkg);
