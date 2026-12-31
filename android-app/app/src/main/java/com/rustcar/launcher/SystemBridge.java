@@ -2095,6 +2095,54 @@ public final class SystemBridge {
         return false;
     }
 
+    /**
+     * Whether Android can show another app in a window over the launcher. Off by default on most units: it needs
+     * "Enable freeform windows" in Developer options, then a restart.
+     */
+    public boolean canOpenAppWindow() {
+        try {
+            if (appCtx.getPackageManager().hasSystemFeature("android.software.freeform_window_management")
+                    || android.provider.Settings.Global.getInt(
+                            appCtx.getContentResolver(), "enable_freeform_support", 0) != 0) {
+                return true;
+            }
+            android.content.res.Resources sys = android.content.res.Resources.getSystem();
+            int id = sys.getIdentifier("config_freeformWindowManagement", "bool", "android");
+            return id != 0 && sys.getBoolean(id);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Opens the real map app in a window at the given screen bounds. Returns false if this unit can't. */
+    public boolean openMapWindow(String mapPkg, android.graphics.Rect bounds) {
+        if (bounds == null || bounds.isEmpty() || !canOpenAppWindow()) return false;
+        clearAccWakeGuard();
+        String pkg = mapPkg == null || mapPkg.isEmpty() ? InlineMapPanel.GOOGLE_MAPS_PKG : mapPkg;
+        try {
+            Intent i = null;
+            ComponentName comp = componentOf(pkg);
+            if (comp != null) {
+                i = Intent.makeMainActivity(comp);
+            } else {
+                i = appCtx.getPackageManager().getLaunchIntentForPackage(pkg);
+            }
+            if (i == null) return false;
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            Bundle opts = android.app.ActivityOptions.makeBasic().setLaunchBounds(bounds).toBundle();
+            // Bounds alone are ignored on some versions; these are the keys ActivityOptions itself uses for freeform
+            if (Build.VERSION.SDK_INT >= 28) {
+                opts.putInt("android.activity.windowingMode", 5);
+            } else {
+                opts.putInt("android.activity.launchStackId", 2);
+            }
+            appCtx.startActivity(i, opts);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Shows the map inside the launcher, centred on the last known position. */
     public boolean openInlineMap(InlineMapPanel panel) {
         clearAccWakeGuard();

@@ -45,6 +45,11 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
     private LauncherView launcherView;
     private RecentAppsOverlay recentAppsOverlay;
     private InlineMapPanel inlineMap;
+    private static final String EXTRA_KEEP_PAGE = "com.rustcar.launcher.EXTRA_KEEP_PAGE";
+    private boolean mapWindowHintShown;
+    /** Package shown in the Page 3 map window, or null while there is none. */
+    private String mapWindowPkg;
+    private long mapWindowOpenedAt;
     private LiveWallpaperHost liveWallpaperHost;
     private WallpaperProfileManager.Profile wallpaperProfile;
     private int liveWallpaperResPreset = WallpaperProfileManager.RES_AUTO;
@@ -192,7 +197,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         inlineMap = new InlineMapPanel(this, uri -> systemBridge.openGoogleMaps(uri));
         root.addView(inlineMap, new FrameLayout.LayoutParams(0, 0));
-        launcherView.setInlineMap(inlineMap);
+        launcherView.setInlineMap(inlineMap, this::onMapPageVisible);
         root.addView(recentAppsOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
@@ -214,6 +219,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (intent != null && intent.getBooleanExtra(EXTRA_KEEP_PAGE, false)) return; // our own hideMapWindow()
         setIntent(intent);
         if (EditionConfig.IS_CAR_STEREO && systemBridge != null && intent != null
                 && intent.getBooleanExtra(CarBootWakeReceiver.EXTRA_ACC_WAKE, false)) {
@@ -275,6 +281,12 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
     @Override
     protected void onStop() {
         super.onStop();
+        if (mapWindowPkg != null && SystemClock.uptimeMillis() - mapWindowOpenedAt < 5000L) {
+            // Covered right after opening: Android reused a full-screen map that was already running
+            mapWindowPkg = null;
+            Toast.makeText(this, "The map was already open full screen. Force stop it in Settings > Apps, then "
+                    + "press Launch Map again", Toast.LENGTH_LONG).show();
+        }
         if (liveWallpaperHost != null) {
             liveWallpaperHost.onHostStop();
         }
@@ -732,6 +744,33 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
         }
     }
 
+    private boolean openMapWindow(String pkg) {
+        if (!systemBridge.openMapWindow(pkg, launcherView.mapWindowBounds())) return false;
+        mapWindowPkg = pkg;
+        mapWindowOpenedAt = SystemClock.uptimeMillis();
+        return true;
+    }
+
+    /** The map window floats over the whole launcher, so it is put behind it whenever Page 3 is not showing. */
+    private void onMapPageVisible(boolean visible) {
+        if (mapWindowPkg == null) return;
+        if (visible) {
+            openMapWindow(mapWindowPkg);
+        } else {
+            hideMapWindow();
+        }
+    }
+
+    private void hideMapWindow() {
+        if (mapWindowPkg == null) return;
+        try {
+            // Only a home launch hides a floating window; moveTaskToFront leaves it on screen (Android 11)
+            startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                    .setComponent(getComponentName()).putExtra(EXTRA_KEEP_PAGE, true)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));
+        } catch (Throwable ignored) {}
+    }
+
     private void dispatchRustAction(int kind, String arg) {
         if (systemBridge == null) return;
         switch (kind) {
@@ -742,10 +781,20 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
                 systemBridge.launchDspApp(arg);
                 break;
             case NativeBridge.ACTION_LAUNCH_MAP:
-                // Google Maps opens inside Page 3; another chosen map app still opens as an app
-                if (!(arg.isEmpty() || InlineMapPanel.GOOGLE_MAPS_PKG.equals(arg))
-                        || inlineMap == null || !systemBridge.openInlineMap(inlineMap)) {
-                    systemBridge.launchMapApp(arg);
+                // The real app in a window on Page 3 where Android allows it, as only the app can navigate.
+                // Otherwise Google Maps falls back to its website there, and other map apps open full screen.
+                if (openMapWindow(arg)) {
+                    if (inlineMap != null) inlineMap.close();
+                } else {
+                    if (!mapWindowHintShown && !systemBridge.canOpenAppWindow()) {
+                        mapWindowHintShown = true;
+                        Toast.makeText(this, "To navigate here: Developer options > Enable freeform windows, then "
+                                + "restart the screen", Toast.LENGTH_LONG).show();
+                    }
+                    if (!(arg.isEmpty() || InlineMapPanel.GOOGLE_MAPS_PKG.equals(arg))
+                            || inlineMap == null || !systemBridge.openInlineMap(inlineMap)) {
+                        systemBridge.launchMapApp(arg);
+                    }
                 }
                 break;
             case NativeBridge.ACTION_LAUNCH_VOICE:
@@ -935,6 +984,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
     public void onOpenBuiltInRecentsRequested() {
         if (isFinishing() || isDestroyed()) return;
         if (recentAppsOverlay != null) {
+            hideMapWindow();
             recentAppsOverlay.show();
         }
     }
