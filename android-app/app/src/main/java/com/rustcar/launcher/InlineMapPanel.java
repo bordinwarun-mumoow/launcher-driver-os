@@ -28,9 +28,9 @@ import android.widget.TextView;
 import java.util.Locale;
 
 /**
- * Google Maps website shown over the Page 3 card, so opening the map does not leave the launcher.
+ * Google Maps website shown on Page 3 beside the speedometer, so opening the map does not leave the launcher.
  * Android does not let an ordinary app embed another app's screen, hence the website. It has no voice guidance:
- * the "Maps app" button, and any link the site makes to the app (e.g. Start), hand over to the full app.
+ * the site's own links to the app (Open app, Start) hand over to the full app when tapped.
  * On each load the site asks whether to open its app or stay on the web; its automatic jump to the app is blocked
  * because it comes without a tap.
  * The WebView exists only while the panel is open, and is paused whenever the panel is hidden.
@@ -46,16 +46,13 @@ public final class InlineMapPanel extends FrameLayout {
     }
 
     private final Host host;
-    private final TextView speedChip;
     private final TextView message;
-    private final TextView appBtn;
     private final TextView closeBtn;
     private WebView web;
     private boolean open;
     private boolean pageVisible;
     private boolean hostResumed = true;
     private boolean webRunning;
-    private int lastSpeed;
     private String startUrl = "";
 
     public InlineMapPanel(Context context, Host host) {
@@ -75,18 +72,15 @@ public final class InlineMapPanel extends FrameLayout {
         message = new TextView(context);
         message.setTextColor(0xFFD2DCE6);
         message.setGravity(Gravity.CENTER);
+        int pad = Math.round(24 * context.getResources().getDisplayMetrics().density);
+        message.setPadding(pad, pad, pad, pad);
         message.setVisibility(GONE);
         message.setOnClickListener(v -> reload());
         addView(message, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-        speedChip = chip(context, "0 km/h");
-        appBtn = chip(context, "Maps app  \u2197");
-        appBtn.setOnClickListener(v -> host.openMapApp(null));
         closeBtn = chip(context, "\u2715");
         closeBtn.setContentDescription("Close map");
         closeBtn.setOnClickListener(v -> close());
-        addView(speedChip);
-        addView(appBtn);
         addView(closeBtn);
     }
 
@@ -99,7 +93,7 @@ public final class InlineMapPanel extends FrameLayout {
         return t;
     }
 
-    /** Places the panel over the Page 3 card and sizes its buttons for touch use in a car. */
+    /** Places the panel on Page 3 and its close button in the site's header. */
     public void setBounds(int left, int top, int width, int height) {
         if (width <= 0 || height <= 0) return;
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) getLayoutParams();
@@ -113,15 +107,9 @@ public final class InlineMapPanel extends FrameLayout {
         lp.height = height;
         setLayoutParams(lp);
 
-        int btnH = Math.round(height * 0.105f);
-        int gap = Math.round(height * 0.02f);
-        // Top right, below the site's 45dp header: its search panel is on the left, its locate button and the
-        // map credits are at the bottom
-        int y = Math.round(45 * getResources().getDisplayMetrics().density) + gap;
-        int appW = Math.round(btnH * 2.9f);
-        place(closeBtn, btnH, btnH, gap, y);
-        place(appBtn, appW, btnH, gap * 2 + btnH, y);
-        place(speedChip, Math.round(btnH * 2.2f), btnH, gap * 3 + btnH + appW, y);
+        // The site's 45dp header is free between its logo and its own "Open app" button; the rest of the page is in use
+        float dp = getResources().getDisplayMetrics().density;
+        place(closeBtn, Math.round(56 * dp), Math.round(39 * dp), Math.round(114 * dp), Math.round(3 * dp));
         message.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, height * 0.045f);
         invalidateOutline();
     }
@@ -176,12 +164,6 @@ public final class InlineMapPanel extends FrameLayout {
         if (pageVisible == visible) return;
         pageVisible = visible;
         apply();
-    }
-
-    public void setSpeed(int kmh) {
-        if (kmh == lastSpeed) return;
-        lastSpeed = kmh;
-        speedChip.setText(kmh + " km/h");
     }
 
     public void onHostResume() {

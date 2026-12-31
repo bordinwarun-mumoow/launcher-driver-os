@@ -231,22 +231,23 @@ public final class LauncherView extends View {
         inlineMap = panel;
     }
 
-    /** Keeps the map panel on the Page 3 card. Posted, as view changes are not allowed while drawing. */
+    /** Keeps the map panel on the right side of the Page 3 card, beside the speedometer. Posted, as view changes are not allowed while drawing. */
     private void updateInlineMap(boolean blackout) {
         InlineMapPanel panel = inlineMap;
         if (panel == null) return;
         boolean visible = !blackout && iState[1] == 0 && Math.abs(fState[0] - 2f) < 0.01f;
-        int speed = Math.round(fState[3]);
-        int left = Math.round(rects[264]), top = Math.round(rects[265]);
-        int width = Math.round(rects[266]), height = Math.round(rects[267]);
-        long state = ((((((visible ? 1L : 0L) * 1000 + speed) * 10000 + left) * 10000 + top) * 10000 + width)) * 10000
-                + height;
+        float cardH = rects[267];
+        float gap = cardH * 0.025f;
+        float divX = rects[268] + rects[270] + cardH * 0.034f; // same divider as drawPage3MapApps
+        int left = Math.round(divX + gap), top = Math.round(rects[265] + gap);
+        int width = Math.round(rects[264] + rects[266] - gap) - left;
+        int height = Math.round(cardH - gap * 2f);
+        long state = ((((visible ? 1L : 0L) * 10000 + left) * 10000 + top) * 10000 + width) * 10000 + height;
         if (state == inlineMapState) return;
         inlineMapState = state;
         post(() -> {
             panel.setBounds(left, top, width, height);
             panel.setPageVisible(visible);
-            panel.setSpeed(speed);
         });
     }
 
