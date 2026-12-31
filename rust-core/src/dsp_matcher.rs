@@ -636,6 +636,7 @@ fn score_phone_link_bridge(app: &InstalledApp, prefer_android_auto: bool) -> i32
         ("easyconnection", 155),
         ("autolink", 150),
         ("carplay", 150),
+        ("appleplay", 150), // iMotor's name for its CarPlay icon
         ("เชื่อมมือถือ", 145),
         ("เชื่อมต่อมือถือ", 145),
     ];

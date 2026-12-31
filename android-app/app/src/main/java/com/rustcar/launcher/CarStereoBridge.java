@@ -72,6 +72,7 @@ public final class CarStereoBridge {
         MICRONTEK,
         QF,
         KSW,
+        IMOTOR,
         GENERIC_CAR
     }
 
@@ -176,6 +177,19 @@ public final class CarStereoBridge {
     private static final String NWD_SETTING_MAX_FADER_BALANCE = "mcu_max_balance_fader";
     private static final String NWD_SETTING_ARM_VOL_TYPE = "nwd_arm_volume_type";
     private static final String NWD_SETTING_BT_PHONE_STATUS = "bt_phone_status";
+    // iMotor platform: Bluetooth player commands and media broadcasts
+    private static final String IMOTOR_BT_MUSIC_PKG = "com.imotor.btmusic";
+    private static final String ACTION_IMOTOR_BT_COMMAND = "com.imotor.btmusic.ACTION_MEDIA_COMMAND";
+    private static final String ACTION_IMOTOR_MEDIA_UPDATE = "com.imotor.intent.MEDIA_UPDATE";
+    private static final String ACTION_IMOTOR_MEDIA_INFO = "com.imotor.intent.MEDIA_INFO";
+    private static final String ACTION_IMOTOR_MEDIA_STATE = "com.imotor.intent.MEDIA_PLAY_STATE";
+    private static final String ACTION_IMOTOR_MEDIA_TIME = "com.imotor.intent.MEDIA_PLAY_TIME_INFO";
+    private static final int IMOTOR_MEDIA_TYPE_BT = 3;
+    private static final int IMOTOR_CMD_PLAY = 1;
+    private static final int IMOTOR_CMD_PAUSE = 2;
+    private static final int IMOTOR_CMD_NEXT = 4;
+    private static final int IMOTOR_CMD_PREV = 5;
+
     private static final String ACTION_NWD_EMU_MCU = "com.nwd.action.EMU_RECEIVER_MCU_PROTOCAL";
     private static final String ACTION_NWD_VOL_CHANGED = "com.nwd.action.VOLUME_CHANGED";
     private static final String ACTION_NWD_APP_IN_OUT = "com.nwd.action.ACTION_APP_IN_OUT";
@@ -371,7 +385,11 @@ public final class CarStereoBridge {
             "com.android.bt.music",
             "android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED",
             "android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED",
-            "android.bluetooth.avrcp-controller.profile.action.CONNECTION_STATE_CHANGED"
+            "android.bluetooth.avrcp-controller.profile.action.CONNECTION_STATE_CHANGED",
+            // iMotor (com.imotor.*, Rockchip RK3326 "auto_rk_t10" / "auto_rk_t20")
+            ACTION_IMOTOR_MEDIA_INFO,
+            ACTION_IMOTOR_MEDIA_STATE,
+            ACTION_IMOTOR_MEDIA_TIME
     };
 
     private static final String[] OEM_CALLLOG_URIS = {
@@ -1165,6 +1183,11 @@ public final class CarStereoBridge {
                 }
                 return;
             }
+            if (ACTION_IMOTOR_MEDIA_INFO.equals(act) || ACTION_IMOTOR_MEDIA_STATE.equals(act)
+                    || ACTION_IMOTOR_MEDIA_TIME.equals(act)) {
+                handleImotorMedia(act, intent);
+                return;
+            }
             if ("com.bt.ACTION_BT_MUSIC_PLAY".equals(act)) {
                 nwdBtA2dpConnected = true;
                 nwdBtDevConnected = true;
@@ -1395,12 +1418,62 @@ public final class CarStereoBridge {
     }
 
     public void setKnownBtPackages(String btPhonePkg, String btMusicPkg) {
+        // Ids may be "package/activity" for apps with several icons; broadcasts and lookups need the package
         if (btPhonePkg != null && !btPhonePkg.isEmpty()) {
-            this.activeBtPhonePkg = btPhonePkg;
+            this.activeBtPhonePkg = packageOf(btPhonePkg);
         }
         if (btMusicPkg != null && !btMusicPkg.isEmpty()) {
-            this.activeBtMusicPkg = btMusicPkg;
+            this.activeBtMusicPkg = packageOf(btMusicPkg);
         }
+    }
+
+    private static String packageOf(String appId) {
+        int slash = appId.indexOf('/');
+        return slash > 0 ? appId.substring(0, slash) : appId;
+    }
+
+    /** iMotor media broadcasts cover every source; only Bluetooth ones belong to the BT player. */
+    private void handleImotorMedia(String act, Intent intent) {
+        if (intent.getIntExtra("Media_Type", 0) != IMOTOR_MEDIA_TYPE_BT) return;
+        if (ACTION_IMOTOR_MEDIA_INFO.equals(act)) {
+            String title = safeStr(intent.getStringExtra("Media_Title"));
+            if (!title.equals(oemMediaTitle)) {
+                oemMediaPositionMs = 0L;
+                oemMediaDurationMs = 0L;
+            }
+            oemMediaTitle = title;
+            oemMediaArtist = safeStr(intent.getStringExtra("Media_Artist"));
+            oemMediaAlbum = safeStr(intent.getStringExtra("Media_Album"));
+        } else if (ACTION_IMOTOR_MEDIA_STATE.equals(act)) {
+            oemMediaPlaying = intent.getIntExtra("Play_State", -1) == 1;
+        } else {
+            // Both times are in seconds
+            oemMediaPositionMs = Math.max(0, intent.getIntExtra("Media_Current_Time", 0)) * 1000L;
+            int total = intent.getIntExtra("Media_Total_Time", 0);
+            if (total > 0) oemMediaDurationMs = total * 1000L;
+        }
+        oemMediaUpdateElapsedMs = SystemClock.elapsedRealtime();
+        pushOemBtMediaUpdate();
+    }
+
+    private void sendImotorBtCommand(int cmd) {
+        try {
+            Intent i = new Intent(ACTION_IMOTOR_BT_COMMAND);
+            i.setPackage(IMOTOR_BT_MUSIC_PKG);
+            i.putExtra("CMD_NAME", cmd);
+            appCtx.sendBroadcast(i);
+        } catch (Throwable ignored) {}
+        mainHandler.postDelayed(this::requestImotorMediaUpdate, 350L);
+    }
+
+    /** Asks the iMotor Bluetooth player to broadcast its current track and play state again. */
+    private void requestImotorMediaUpdate() {
+        if (destroyed || platform != Platform.IMOTOR) return;
+        try {
+            Intent i = new Intent(ACTION_IMOTOR_MEDIA_UPDATE);
+            i.setPackage(IMOTOR_BT_MUSIC_PKG);
+            appCtx.sendBroadcast(i);
+        } catch (Throwable ignored) {}
     }
 
     public String getActiveBtPhonePackage() {
@@ -1498,6 +1571,7 @@ public final class CarStereoBridge {
         if (shouldTryNwdServices() || shouldTryNwdBtService()) {
             refreshNwdStateAsync();
         }
+        requestImotorMediaUpdate();
     }
 
     public void onLauncherPause() {
@@ -1773,6 +1847,9 @@ public final class CarStereoBridge {
                                 : "com.wits.ksw.VOLUME_DOWN"));
                         break;
                     }
+                    case IMOTOR:
+                        // Volume follows Android's STREAM_MUSIC; there is no vendor volume broadcast
+                        break;
                     case JANCAR: {
                         dispatchJancarFallbackVolume(up);
                         break;
@@ -2534,6 +2611,22 @@ public final class CarStereoBridge {
                 nwdBtCallVoid(bt, TX_BT_QUERY_A2DP_ID3);
             });
             pushOemBtMediaUpdate();
+            return true;
+        }
+
+        if (platform == Platform.IMOTOR) {
+            // Handled here in full: a media key on top of the explicit command would toggle playback twice
+            if (action == NativeBridge.ACTION_MEDIA_PREV) {
+                sendImotorBtCommand(IMOTOR_CMD_PREV);
+            } else if (action == NativeBridge.ACTION_MEDIA_NEXT) {
+                sendImotorBtCommand(IMOTOR_CMD_NEXT);
+            } else {
+                boolean play = !oemMediaPlaying;
+                sendImotorBtCommand(play ? IMOTOR_CMD_PLAY : IMOTOR_CMD_PAUSE);
+                oemMediaPlaying = play;
+                oemMediaUpdateElapsedMs = SystemClock.elapsedRealtime();
+                pushOemBtMediaUpdate();
+            }
             return true;
         }
 
@@ -3472,6 +3565,8 @@ public final class CarStereoBridge {
     }
 
     public void sendOemMediaControl(int action) {
+        // iMotor follows the standard media key that the caller also dispatches
+        if (platform == Platform.IMOTOR) return;
         try {
             int keyCode = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
             if (action == NativeBridge.ACTION_MEDIA_PREV) keyCode = KeyEvent.KEYCODE_MEDIA_PREVIOUS;
@@ -4613,6 +4708,11 @@ public final class CarStereoBridge {
 
     private static Platform detectPlatform(Context ctx) {
         PackageManager pm = ctx.getPackageManager();
+        // 0. iMotor ships on the same RK3326 chip that the Jancar fingerprint below looks for
+        if (isPkgInstalled(pm, IMOTOR_BT_MUSIC_PKG) || isPkgInstalled(pm, "com.imotor.ams")
+                || isPkgInstalled(pm, "com.imotor.phoneconnect")) {
+            return Platform.IMOTOR;
+        }
         // 1. Check Jancar FIRST (before mcu_system_volume, because both Jancar and NWD may expose mcu_system_volume!)
         if (isPkgInstalled(pm, JANCAR_SERVICES_PKG)
                 || isPkgInstalled(pm, "com.jancar.settings")

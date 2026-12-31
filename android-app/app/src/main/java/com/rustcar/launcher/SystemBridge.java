@@ -1393,7 +1393,7 @@ public final class SystemBridge {
         if (pkg == null || pkg.isEmpty()) return false;
         String low = pkg.toLowerCase(Locale.US);
         return low.contains("zlink") || low.contains("tlink") || low.contains("carlink")
-                || low.contains("phonelink") || low.contains("carbit") || low.contains("autokit")
+                || low.contains("phonelink") || low.contains("phoneconnect") || low.contains("carbit") || low.contains("autokit")
                 || low.contains("speedplay") || low.contains("carletter") || low.contains("headunit")
                 || low.contains("easyconn") || low.contains("projection.gearhead");
     }
@@ -1734,6 +1734,53 @@ public final class SystemBridge {
         launcherAppsCallbackRegistered = false;
     }
 
+    /**
+     * Adds every launcher icon of one package. The activity that a plain package launch opens keeps the bare
+     * package name as its id (so saved slots stay valid); any further icon gets a "package/activity" id.
+     * Head units often ship one APK with several icons, e.g. CarPlay, Android Auto and AirPlay on iMotor.
+     */
+    private static void addLauncherEntries(
+            PackageManager pm, String pkg, List<LauncherActivityInfo> infos, HashMap<String, AppEntry> found) {
+        ComponentName main = null;
+        if (infos.size() > 1) {
+            try {
+                Intent li = pm.getLaunchIntentForPackage(pkg);
+                if (li != null) main = li.getComponent();
+            } catch (Throwable ignored) {}
+        }
+        LauncherActivityInfo first = infos.get(0);
+        for (LauncherActivityInfo info : infos) {
+            if (info.getComponentName().equals(main)) {
+                first = info;
+                break;
+            }
+        }
+        HashSet<String> labels = new HashSet<>();
+        String lbl = launcherLabel(first.getLabel(), pkg);
+        labels.add(lbl);
+        boolean isSys = (first.getApplicationInfo().flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+        found.put(pkg, new AppEntry(pkg, lbl, isSys, first.getComponentName()));
+        for (LauncherActivityInfo info : infos) {
+            if (info == first) continue;
+            String extraLbl = launcherLabel(info.getLabel(), pkg);
+            if (!labels.add(extraLbl)) continue; // alias of an icon already listed
+            String id = pkg + "/" + info.getComponentName().getClassName();
+            found.put(id, new AppEntry(id, extraLbl, isSys, info.getComponentName()));
+        }
+    }
+
+    private static String launcherLabel(CharSequence label, String fallback) {
+        String s = label != null ? label.toString().trim() : "";
+        return s.isEmpty() ? fallback : s;
+    }
+
+    /** Returns the activity of a "package/activity" app id, or null for a plain package name. */
+    private static ComponentName componentOf(String appId) {
+        int slash = appId.indexOf('/');
+        if (slash <= 0 || slash == appId.length() - 1) return null;
+        return new ComponentName(appId.substring(0, slash), appId.substring(slash + 1));
+    }
+
     public void loadInstalledAppsAsync() {
         bgExec.execute(() -> {
             PackageManager pm = appCtx.getPackageManager();
@@ -1745,15 +1792,20 @@ public final class SystemBridge {
                 try {
                     List<LauncherActivityInfo> laList = launcherApps.getActivityList(null, Process.myUserHandle());
                     if (laList != null) {
+                        HashMap<String, List<LauncherActivityInfo>> byPkg = new HashMap<>();
                         for (LauncherActivityInfo info : laList) {
                             if (info == null || info.getApplicationInfo() == null) continue;
                             String pkg = info.getApplicationInfo().packageName;
-                            if (pkg == null || pkg.equals(selfPkg) || found.containsKey(pkg)) continue;
-                            CharSequence lblCs = info.getLabel();
-                            String lbl = lblCs != null ? lblCs.toString().trim() : pkg;
-                            if (lbl.isEmpty()) lbl = pkg;
-                            boolean isSys = (info.getApplicationInfo().flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                            found.put(pkg, new AppEntry(pkg, lbl, isSys, info.getComponentName()));
+                            if (pkg == null || pkg.equals(selfPkg)) continue;
+                            List<LauncherActivityInfo> group = byPkg.get(pkg);
+                            if (group == null) {
+                                group = new ArrayList<>();
+                                byPkg.put(pkg, group);
+                            }
+                            group.add(info);
+                        }
+                        for (Map.Entry<String, List<LauncherActivityInfo>> e : byPkg.entrySet()) {
+                            addLauncherEntries(pm, e.getKey(), e.getValue(), found);
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -1879,14 +1931,19 @@ public final class SystemBridge {
                 try {
                     PackageManager pm = appCtx.getPackageManager();
                     Drawable d = null;
+                    ComponentName comp = componentOf(pkg);
                     try {
-                        Intent li = pm.getLaunchIntentForPackage(pkg);
-                        if (li != null && li.getComponent() != null) {
-                            d = pm.getActivityIcon(li.getComponent());
+                        if (comp != null) {
+                            d = pm.getActivityIcon(comp);
+                        } else {
+                            Intent li = pm.getLaunchIntentForPackage(pkg);
+                            if (li != null && li.getComponent() != null) {
+                                d = pm.getActivityIcon(li.getComponent());
+                            }
                         }
                     } catch (Throwable ignored) {}
                     if (d == null) {
-                        d = pm.getApplicationIcon(pkg);
+                        d = pm.getApplicationIcon(comp != null ? comp.getPackageName() : pkg);
                     }
                     Bitmap bmp = drawableToSmallBitmap(d, 192);
                     if (bmp != null) {
@@ -1934,6 +1991,16 @@ public final class SystemBridge {
         }
         if (cachedCn != null && launchComponent(cachedCn)) {
             return true;
+        }
+        ComponentName comp = componentOf(pkg);
+        if (comp != null) {
+            try {
+                Intent i = Intent.makeMainActivity(comp);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                appCtx.startActivity(i);
+                return true;
+            } catch (Throwable ignored) {}
+            pkg = comp.getPackageName(); // activity gone after a firmware update: open the app itself
         }
         try {
             PackageManager pm = appCtx.getPackageManager();
@@ -2026,6 +2093,75 @@ public final class SystemBridge {
         } catch (Throwable ignored) {}
 
         return false;
+    }
+
+    /**
+     * Whether Android can show another app in a window over the launcher. Off by default on most units: it needs
+     * "Enable freeform windows" in Developer options, then a restart.
+     */
+    public boolean canOpenAppWindow() {
+        try {
+            if (appCtx.getPackageManager().hasSystemFeature("android.software.freeform_window_management")
+                    || android.provider.Settings.Global.getInt(
+                            appCtx.getContentResolver(), "enable_freeform_support", 0) != 0) {
+                return true;
+            }
+            android.content.res.Resources sys = android.content.res.Resources.getSystem();
+            int id = sys.getIdentifier("config_freeformWindowManagement", "bool", "android");
+            return id != 0 && sys.getBoolean(id);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Opens the real map app in a window at the given screen bounds. Returns false if this unit can't. */
+    public boolean openMapWindow(String mapPkg, android.graphics.Rect bounds) {
+        if (bounds == null || bounds.isEmpty() || !canOpenAppWindow()) return false;
+        clearAccWakeGuard();
+        String pkg = mapPkg == null || mapPkg.isEmpty() ? InlineMapPanel.GOOGLE_MAPS_PKG : mapPkg;
+        try {
+            Intent i = null;
+            ComponentName comp = componentOf(pkg);
+            if (comp != null) {
+                i = Intent.makeMainActivity(comp);
+            } else {
+                i = appCtx.getPackageManager().getLaunchIntentForPackage(pkg);
+            }
+            if (i == null) return false;
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            Bundle opts = android.app.ActivityOptions.makeBasic().setLaunchBounds(bounds).toBundle();
+            // Bounds alone are ignored on some versions; these are the keys ActivityOptions itself uses for freeform
+            if (Build.VERSION.SDK_INT >= 28) {
+                opts.putInt("android.activity.windowingMode", 5);
+            } else {
+                opts.putInt("android.activity.launchStackId", 2);
+            }
+            appCtx.startActivity(i, opts);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Shows the map inside the launcher, centred on the last known position. */
+    public boolean openInlineMap(InlineMapPanel panel) {
+        clearAccWakeGuard();
+        return panel.open(lastLat, lastLon, hasGpsCoords);
+    }
+
+    /** Opens the Google Maps app, at the given link if there is one. */
+    public void openGoogleMaps(Uri uri) {
+        clearAccWakeGuard();
+        if (uri != null) {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, uri);
+                i.setPackage(InlineMapPanel.GOOGLE_MAPS_PKG);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                appCtx.startActivity(i);
+                return;
+            } catch (Throwable ignored) {}
+        }
+        launchMapApp(InlineMapPanel.GOOGLE_MAPS_PKG);
     }
 
     public boolean launchMapApp(String mapPkg) {

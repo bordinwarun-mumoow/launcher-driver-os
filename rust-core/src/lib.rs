@@ -1147,6 +1147,7 @@ mod tests {
         for &(w, h, d) in &[
             (1024.0, 600.0, 1.0),
             (1280.0, 720.0, 1.5),
+            (1280.0, 800.0, 1.0),
             (1575.0, 836.0, 2.0),
             (1920.0, 1080.0, 2.0),
             (2000.0, 1200.0, 2.0),
@@ -2293,6 +2294,42 @@ mod tests {
             engine.config.home_slots[5].as_ref().map(|s| s.package_name.as_str()),
             Some("com.nwd.android.phone")
         );
+    }
+
+    #[test]
+    fn test_imotor_unit_apps_map_to_dock_slots() {
+        let app = |p: &str, l: &str| dsp_matcher::InstalledApp {
+            package_name: p.to_string(),
+            label: l.to_string(),
+            is_system: true,
+        };
+        // One APK carries several projection icons; labels are the Thai ones shown by the unit.
+        // The same must hold whichever icon happens to own the bare package name.
+        let link = "com.imotor.phoneconnect";
+        for main in ["Carplay", "AndroidAuto", "Airplay"] {
+            let id = |cls: &str| if cls == main { link.to_string() } else { format!("{link}/{link}.{cls}") };
+            let mut engine = LauncherEngine::new(String::new());
+            engine.resize(1280.0, 800.0, 1.0);
+            engine.set_installed_apps(vec![
+                app(&id("Airplay"), "Airplay"),
+                app(&id("AndroidAuto"), "Android Auto"),
+                app(&id("AndroidLink"), "Android Link"),
+                app(&id("Carplay"), "ApplePlay"),
+                app("com.imotor.btmusic", "เพลงบลูทูธ"),
+                app("com.example.btcall", "โทรศัพท์บลูทูธ"),
+                app("com.imotorfmam", "วิทยุ"),
+                app("com.example.sound", "EQ"),
+            ]);
+            let slot = |i: usize| engine.config.home_slots[i].as_ref().unwrap().package_name.clone();
+            assert_eq!(slot(0), id("Carplay"), "main icon {main}");
+            assert_eq!(slot(1), id("AndroidAuto"), "main icon {main}");
+            assert_eq!(slot(3), "com.imotorfmam");
+            assert_eq!(slot(4), "com.imotor.btmusic");
+            assert_eq!(slot(5), "com.example.btcall");
+            assert_eq!(engine.config.bt_music_package, "com.imotor.btmusic");
+            assert_eq!(engine.config.bt_phone_package, "com.example.btcall");
+            assert_eq!(engine.config.dsp_package, "com.example.sound");
+        }
     }
 
     #[test]

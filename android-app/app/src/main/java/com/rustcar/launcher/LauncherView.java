@@ -77,6 +77,11 @@ public final class LauncherView extends View {
 
     // Pre-allocated JNI transfer buffers (0 allocations per frame)
     private final float[] rects = new float[468];
+    private InlineMapPanel inlineMap;
+    private java.util.function.Consumer<Boolean> mapPageListener;
+    private boolean mapPageVisible;
+    private long inlineMapState = -1L;
+    private final android.graphics.Rect mapArea = new android.graphics.Rect();
     private final float[] fState = new float[16];
     private final int[] iState = new int[74];
     private final float[] settingsItems = new float[240];
@@ -223,6 +228,47 @@ public final class LauncherView extends View {
             logoOpts.inScaled = false;
             brandLogoBitmap = BitmapFactory.decodeResource(context.getResources(), R.drawable.brand_logo, logoOpts);
         } catch (Throwable ignored) {}
+    }
+
+    /** onPageVisible runs with true when Page 3 settles with nothing over it, and with false when that ends. */
+    public void setInlineMap(InlineMapPanel panel, java.util.function.Consumer<Boolean> onPageVisible) {
+        inlineMap = panel;
+        mapPageListener = onPageVisible;
+    }
+
+    /** Screen position of the map area on Page 3, or null before the first layout. */
+    public android.graphics.Rect mapWindowBounds() {
+        if (inlineMapState == -1L || mapArea.isEmpty()) return null;
+        int[] at = new int[2];
+        getLocationOnScreen(at);
+        android.graphics.Rect r = new android.graphics.Rect(mapArea);
+        r.offset(at[0], at[1]);
+        return r;
+    }
+
+    /** Keeps the map panel on the right side of the Page 3 card, beside the speedometer. Posted, as view changes are not allowed while drawing. */
+    private void updateInlineMap(boolean blackout) {
+        InlineMapPanel panel = inlineMap;
+        if (panel == null) return;
+        boolean visible = !blackout && iState[1] == 0 && Math.abs(fState[0] - 2f) < 0.01f;
+        float cardH = rects[267];
+        float gap = cardH * 0.025f;
+        float divX = rects[268] + rects[270] + cardH * 0.034f; // same divider as drawPage3MapApps
+        int left = Math.round(divX + gap), top = Math.round(rects[265] + gap);
+        int width = Math.round(rects[264] + rects[266] - gap) - left;
+        int height = Math.round(cardH - gap * 2f);
+        mapArea.set(left, top, left + width, top + height);
+        long state = ((((visible ? 1L : 0L) * 10000 + left) * 10000 + top) * 10000 + width) * 10000 + height;
+        if (state == inlineMapState) return;
+        inlineMapState = state;
+        post(() -> {
+            panel.setBounds(left, top, width, height);
+            panel.setPageVisible(visible);
+            if (visible != mapPageVisible) {
+                mapPageVisible = visible;
+                mapPageListener.accept(visible);
+            }
+        });
     }
 
     @Override
@@ -694,6 +740,7 @@ public final class LauncherView extends View {
         if (w <= 0 || h <= 0) return;
 
         // Display Blackout / Screen Off mode: pure #000000 with zero UI overdraw (tap anywhere to wake)
+        updateInlineMap(iState[32] == 1);
         if (iState[32] == 1) {
             canvas.drawColor(Color.BLACK);
             return;
