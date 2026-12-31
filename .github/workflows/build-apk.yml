@@ -84,7 +84,7 @@ jobs:
           DRIVEOS_KEYSTORE_PASS: ${{ secrets.DRIVEOS_KEYSTORE_PASS }}
           DRIVEOS_KEY_ALIAS: ${{ secrets.DRIVEOS_KEY_ALIAS }}
           DRIVEOS_KEY_PASS: ${{ secrets.DRIVEOS_KEY_PASS }}
-          OTA_RELEASE_TAG: v1.3.4.h7
+          OTA_RELEASE_TAG: v1.3.H16
         run: |
           sed -i 's/\r$//' build_apk.sh build_phone_bridge_apk.sh scripts/generate_ota_manifest.sh
           chmod +x build_apk.sh build_phone_bridge_apk.sh scripts/generate_ota_manifest.sh

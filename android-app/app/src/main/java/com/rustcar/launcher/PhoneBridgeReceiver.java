@@ -41,9 +41,9 @@ public final class PhoneBridgeReceiver {
     public static final String BYE_PREFIX = "DRV1|BYE";
     public static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
-    private static final long TELEMETRY_TTL_MS = 75_000L;
-    private static final long PING_INTERVAL_IDLE_MS = 10_000L;
-    private static final long PING_INTERVAL_ACTIVE_MS = 25_000L;
+    private static final long TELEMETRY_TTL_MS = 60_000L;
+    private static final long PING_INTERVAL_IDLE_MS = 6_000L;
+    private static final long PING_INTERVAL_ACTIVE_MS = 12_000L;
     private static final long STD_SPP_COOLDOWN_MS = 45_000L;
     private static final int MAX_LINE_BYTES = 384;
 

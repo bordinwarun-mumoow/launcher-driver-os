@@ -61,8 +61,8 @@ public final class BridgeService extends Service {
 
     private static final String CHANNEL_ID = "driveos_bridge_channel";
     private static final int NOTIF_ID = 45917;
-    private static final long ACTIVE_KEEPALIVE_MS = 25_000L;
-    private static final long CAR_PEER_TTL_MS = 90_000L;
+    private static final long ACTIVE_KEEPALIVE_MS = 12_000L;
+    private static final long CAR_PEER_TTL_MS = 60_000L;
 
     public interface UiListener {
         void onBridgeStateUpdated();
@@ -277,7 +277,7 @@ public final class BridgeService extends Service {
         ensureNotificationChannel();
         telemetry = new TelemetryReader(this, () -> {
             mainHandler.removeCallbacks(debouncedPushRunnable);
-            mainHandler.postDelayed(debouncedPushRunnable, 500L);
+            mainHandler.postDelayed(debouncedPushRunnable, 150L);
         });
     }
 

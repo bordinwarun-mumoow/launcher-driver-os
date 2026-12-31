@@ -6,9 +6,12 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.provider.Settings;
 
 import org.json.JSONObject;
@@ -57,11 +60,15 @@ public final class GitHubOtaUpdater {
     private static final String KEY_VERIFIED_CODE = "ota_verified_code";
     private static final String KEY_VERIFIED_VER = "ota_verified_ver";
     private static final String KEY_VERIFIED_SHA = "ota_verified_sha";
+    private static final String KEY_AVAILABLE_CODE = "ota_available_code";
+    private static final String KEY_AVAILABLE_VER = "ota_available_ver";
+    private static final String KEY_AVAILABLE_MSG = "ota_available_msg";
 
-    private static final long AUTO_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L;
+    private static final long MIN_AUTO_PROBE_GAP_MS = 12_000L;
     private static final int MAX_REDIRECTS = 5;
     private static final int MAX_MANIFEST_BYTES = 64 * 1024;
     private static final long MAX_APK_BYTES = 64L * 1024L * 1024L;
+    private static final int HEAD_TIMEOUT_MS = 10_000;
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int READ_TIMEOUT_MS = 20_000;
 
@@ -103,13 +110,16 @@ public final class GitHubOtaUpdater {
     private volatile String statusMessage = "GitHub OTA · Tap to check";
     private volatile ReleaseInfo availableRelease = null;
     private volatile boolean pendingInstallAfterPermission = false;
+    private volatile boolean checkedInThisProcess = false;
+    private volatile long lastProbeElapsedMs = 0L;
+    private volatile String lastCheckedRedirectUrl = "";
     private volatile HttpURLConnection activeConn = null;
 
     public GitHubOtaUpdater(Context context, Listener listener) {
         this.appCtx = context.getApplicationContext();
         this.listener = listener;
         int code = 1;
-        String verName = EditionConfig.IS_CAR_STEREO ? "1.3.4.h7" : "1.3.4.h6";
+        String verName = "1.3.H16";
         try {
             PackageInfo pi = appCtx.getPackageManager().getPackageInfo(appCtx.getPackageName(), 0);
             if (pi != null) {
@@ -132,18 +142,27 @@ public final class GitHubOtaUpdater {
         notifyListener();
     }
 
+    public boolean isUpdateAlreadyDetected() {
+        return status == STATUS_READY_TO_INSTALL
+                || (status == STATUS_AVAILABLE && availableRelease != null);
+    }
+
     public void checkQuietlyIfDue() {
+        checkQuietlyIfDue(false);
+    }
+
+    public void checkQuietlyIfDue(boolean bypassGap) {
         if (destroyed || status == STATUS_CHECKING || status == STATUS_DOWNLOADING
-                || status == STATUS_READY_TO_INSTALL) {
+                || isUpdateAlreadyDetected()) {
             return;
         }
         if (!isNetworkConnected()) return;
-        SharedPreferences prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        long lastCheck = prefs.getLong(KEY_LAST_CHECK_MS, 0L);
-        if ((System.currentTimeMillis() - lastCheck) < AUTO_CHECK_INTERVAL_MS) {
+        long nowElapsed = SystemClock.elapsedRealtime();
+        if (!bypassGap && lastProbeElapsedMs > 0L && (nowElapsed - lastProbeElapsedMs) < MIN_AUTO_PROBE_GAP_MS) {
             return;
         }
-        checkForUpdatesAsync(false);
+        lastProbeElapsedMs = nowElapsed;
+        checkQuietlyViaHeadProbeAsync();
     }
 
     public void onUserTrigger(Activity activity) {
@@ -155,10 +174,17 @@ public final class GitHubOtaUpdater {
             launchInstaller(activity);
             return;
         }
-        if (status == STATUS_AVAILABLE && availableRelease != null) {
-            downloadAndVerifyAsync(activity, availableRelease);
+        if (status == STATUS_AVAILABLE) {
+            if (availableRelease != null) {
+                downloadAndVerifyAsync(activity, availableRelease);
+                return;
+            }
+            // Restored persisted AVAILABLE indicator before live manifest fetch -> fetch fresh manifest now
+            lastCheckedRedirectUrl = "";
+            checkForUpdatesAsync(true);
             return;
         }
+        lastCheckedRedirectUrl = "";
         checkForUpdatesAsync(true);
     }
 
@@ -180,6 +206,73 @@ public final class GitHubOtaUpdater {
         netExec.shutdownNow();
     }
 
+    /**
+     * Ultra-low-resource automatic update check (~350 bytes total, ZERO response body):
+     * Sends a single no-redirect HTTPS HEAD probe to GitHub's /releases/latest/download/ota.json.
+     * GitHub returns HTTP 302 with Location: .../releases/download/<tag>/ota.json.
+     * - Same release tag as our last successful check -> STOP immediately (0 JSON bytes, < 0.01% CPU).
+     * - New release tag (or first probe in this process) -> fetch ota.json directly from Location!
+     */
+    private void checkQuietlyViaHeadProbeAsync() {
+        netExec.execute(() -> {
+            if (destroyed || status == STATUS_CHECKING || status == STATUS_DOWNLOADING
+                    || isUpdateAlreadyDetected()) {
+                return;
+            }
+            if (!isNetworkConnected()) return;
+            HttpURLConnection headConn = null;
+            String resolvedTargetUrl = "";
+            try {
+                URL manifestUrl = validateAllowedGitHubUrl(MANIFEST_URL);
+                headConn = (HttpURLConnection) manifestUrl.openConnection();
+                activeConn = headConn;
+                headConn.setRequestMethod("HEAD");
+                headConn.setUseCaches(false);
+                headConn.setInstanceFollowRedirects(false);
+                headConn.setConnectTimeout(HEAD_TIMEOUT_MS);
+                headConn.setReadTimeout(HEAD_TIMEOUT_MS);
+                headConn.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0");
+                headConn.setRequestProperty("Pragma", "no-cache");
+                headConn.setRequestProperty("User-Agent", EditionConfig.OTA_USER_AGENT);
+                headConn.setRequestProperty("Accept", "application/json");
+                int code = headConn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_SEE_OTHER
+                        || code == 307
+                        || code == 308) {
+                    String loc = headConn.getHeaderField("Location");
+                    if (loc != null && !loc.trim().isEmpty()) {
+                        URL resolved = new URL(manifestUrl, loc.trim());
+                        validateAllowedGitHubUrl(resolved.toString());
+                        resolvedTargetUrl = resolved.toString();
+                    }
+                } else if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_BAD_METHOD) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+                return;
+            } finally {
+                if (headConn != null) {
+                    try { headConn.disconnect(); } catch (Throwable ignored) {}
+                }
+                if (activeConn == headConn) {
+                    activeConn = null;
+                }
+            }
+
+            if (destroyed) return;
+            if (checkedInThisProcess
+                    && !resolvedTargetUrl.isEmpty()
+                    && resolvedTargetUrl.equals(lastCheckedRedirectUrl)) {
+                return;
+            }
+
+            String fetchUrl = !resolvedTargetUrl.isEmpty() ? resolvedTargetUrl : MANIFEST_URL;
+            fetchAndProcessManifestSync(fetchUrl, resolvedTargetUrl, false);
+        });
+    }
+
     private void checkForUpdatesAsync(final boolean userInitiated) {
         if (userInitiated) {
             setState(STATUS_CHECKING, 0, latestVersion, "Checking GitHub Releases...");
@@ -192,50 +285,67 @@ public final class GitHubOtaUpdater {
                 }
                 return;
             }
-            try {
-                byte[] raw = fetchBytesVerified(MANIFEST_URL, MAX_MANIFEST_BYTES);
-                String jsonStr = new String(raw, StandardCharsets.UTF_8);
-                ReleaseInfo info = parseManifest(jsonStr, SECTION_KEY);
+            fetchAndProcessManifestSync(MANIFEST_URL, "", userInitiated);
+        });
+    }
+
+    private void fetchAndProcessManifestSync(String fetchUrl, String redirectTagUrl, boolean userInitiated) {
+        try {
+            byte[] raw = fetchBytesVerified(fetchUrl, MAX_MANIFEST_BYTES);
+            String jsonStr = new String(raw, StandardCharsets.UTF_8);
+            ReleaseInfo info = parseManifest(jsonStr, SECTION_KEY);
+            checkedInThisProcess = true;
+            if (redirectTagUrl != null && !redirectTagUrl.isEmpty()) {
+                lastCheckedRedirectUrl = redirectTagUrl;
+            }
+            appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis())
+                    .apply();
+
+            if (info == null) {
+                if (userInitiated) {
+                    setState(STATUS_ERROR, 0, "", "Invalid OTA manifest");
+                }
+                return;
+            }
+            String shortLatest = formatShortVersion(info.versionName);
+            if (Build.VERSION.SDK_INT < info.minSdk) {
+                clearPersistedAvailable();
+                setState(STATUS_UP_TO_DATE, 0, shortLatest,
+                        "v" + currentVersionDisplay + " · Requires Android API " + info.minSdk);
+                return;
+            }
+            if (info.versionCode <= currentVersionCode) {
+                availableRelease = null;
+                clearCachedApk();
+                clearPersistedAvailable();
+                setState(STATUS_UP_TO_DATE, 0, shortLatest,
+                        "v" + currentVersionDisplay + " · Up to date");
+                return;
+            }
+            availableRelease = info;
+            if (isCachedApkMatching(info.versionCode, info.sha256)) {
+                clearPersistedAvailable();
+                setState(STATUS_READY_TO_INSTALL, 100, shortLatest,
+                        "v" + shortLatest + " ready · Tap to install");
+            } else {
+                String note = info.changelog.isEmpty()
+                        ? ("v" + shortLatest + " available · Tap to download")
+                        : ("v" + shortLatest + " · " + info.changelog);
                 appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                         .edit()
-                        .putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis())
+                        .putInt(KEY_AVAILABLE_CODE, info.versionCode)
+                        .putString(KEY_AVAILABLE_VER, shortLatest)
+                        .putString(KEY_AVAILABLE_MSG, note)
                         .apply();
-
-                if (info == null) {
-                    if (userInitiated) {
-                        setState(STATUS_ERROR, 0, "", "Invalid OTA manifest");
-                    }
-                    return;
-                }
-                String shortLatest = formatShortVersion(info.versionName);
-                if (Build.VERSION.SDK_INT < info.minSdk) {
-                    setState(STATUS_UP_TO_DATE, 0, shortLatest,
-                            "v" + currentVersionDisplay + " · Requires Android API " + info.minSdk);
-                    return;
-                }
-                if (info.versionCode <= currentVersionCode) {
-                    availableRelease = null;
-                    clearCachedApk();
-                    setState(STATUS_UP_TO_DATE, 0, shortLatest,
-                            "v" + currentVersionDisplay + " · Up to date");
-                    return;
-                }
-                availableRelease = info;
-                if (isCachedApkMatching(info.versionCode, info.sha256)) {
-                    setState(STATUS_READY_TO_INSTALL, 100, shortLatest,
-                            "v" + shortLatest + " ready · Tap to install");
-                } else {
-                    String note = info.changelog.isEmpty()
-                            ? ("v" + shortLatest + " available · Tap to download")
-                            : ("v" + shortLatest + " · " + info.changelog);
-                    setState(STATUS_AVAILABLE, 0, shortLatest, note);
-                }
-            } catch (Throwable e) {
-                if (userInitiated) {
-                    setState(STATUS_ERROR, 0, latestVersion, "GitHub check failed · Tap to retry");
-                }
+                setState(STATUS_AVAILABLE, 0, shortLatest, note);
             }
-        });
+        } catch (Throwable e) {
+            if (userInitiated) {
+                setState(STATUS_ERROR, 0, latestVersion, "GitHub check failed · Tap to retry");
+            }
+        }
     }
 
     private void downloadAndVerifyAsync(final Activity activity, final ReleaseInfo info) {
@@ -391,16 +501,40 @@ public final class GitHubOtaUpdater {
         int cachedCode = prefs.getInt(KEY_VERIFIED_CODE, 0);
         String cachedVer = prefs.getString(KEY_VERIFIED_VER, "");
         File apk = OtaApkProvider.getUpdateApkFile(appCtx);
-        if (cachedCode <= currentVersionCode || !apk.isFile()) {
+        if (cachedCode > currentVersionCode && apk.isFile()) {
+            if (cachedVer != null && !cachedVer.isEmpty()) {
+                latestVersion = cachedVer;
+                status = STATUS_READY_TO_INSTALL;
+                progress = 100;
+                statusMessage = "v" + cachedVer + " ready · Tap to install";
+                return;
+            }
+        } else {
             clearCachedApk();
-            return;
         }
-        if (cachedVer != null && !cachedVer.isEmpty()) {
-            latestVersion = cachedVer;
-            status = STATUS_READY_TO_INSTALL;
-            progress = 100;
-            statusMessage = "v" + cachedVer + " ready · Tap to install";
+        // Restore pending AVAILABLE update indicator across restarts until installed or superseded
+        int availCode = prefs.getInt(KEY_AVAILABLE_CODE, 0);
+        String availVer = prefs.getString(KEY_AVAILABLE_VER, "");
+        String availMsg = prefs.getString(KEY_AVAILABLE_MSG, "");
+        if (availCode > currentVersionCode && availVer != null && !availVer.isEmpty()) {
+            latestVersion = availVer;
+            status = STATUS_AVAILABLE;
+            progress = 0;
+            statusMessage = (availMsg != null && !availMsg.isEmpty())
+                    ? availMsg
+                    : ("v" + availVer + " available · Tap to download");
+        } else if (availCode > 0) {
+            clearPersistedAvailable();
         }
+    }
+
+    private void clearPersistedAvailable() {
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_AVAILABLE_CODE)
+                .remove(KEY_AVAILABLE_VER)
+                .remove(KEY_AVAILABLE_MSG)
+                .apply();
     }
 
     private boolean isCachedApkValid() {
@@ -455,6 +589,15 @@ public final class GitHubOtaUpdater {
         try {
             ConnectivityManager cm = (ConnectivityManager) appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) return false;
+            try {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
             NetworkInfo ni = cm.getActiveNetworkInfo();
             return ni != null && ni.isConnected();
         } catch (Throwable ignored) {
@@ -499,9 +642,12 @@ public final class GitHubOtaUpdater {
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
             URL url = validateAllowedGitHubUrl(current);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setUseCaches(false);
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
             conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0");
+            conn.setRequestProperty("Pragma", "no-cache");
             conn.setRequestProperty("User-Agent", EditionConfig.OTA_USER_AGENT);
             conn.setRequestProperty("Accept", "application/json, application/octet-stream");
             int code = conn.getResponseCode();

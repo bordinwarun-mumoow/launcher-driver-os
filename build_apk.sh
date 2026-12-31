@@ -7,18 +7,18 @@ case "$EDITION" in
         IS_CAR_STEREO="true"
         OTA_SECTION_KEY="launcher"
         EDITION_BADGE_PREFIX="Car Stereo v"
-        OTA_USER_AGENT="DriveOS-OTA/1.3.4.h7 (Android; CarStereo)"
-        VERSION_CODE=28
-        VERSION_NAME="1.3.4.h7-CarStereo"
+        OTA_USER_AGENT="DriveOS-OTA/1.3.H16 (Android; CarStereo)"
+        VERSION_CODE=46
+        VERSION_NAME="1.3.H16-CarStereo"
         APK_FILENAME="DriveOS-Launcher-CarStereo-v1.3-android7.1+.apk"
         ;;
     standard)
         IS_CAR_STEREO="false"
         OTA_SECTION_KEY="standard"
         EDITION_BADGE_PREFIX="Standard v"
-        OTA_USER_AGENT="DriveOS-OTA/1.3.4.h6 (Android; Standard)"
-        VERSION_CODE=27
-        VERSION_NAME="1.3.4.h6-Standard"
+        OTA_USER_AGENT="DriveOS-OTA/1.3.H16 (Android; Standard)"
+        VERSION_CODE=44
+        VERSION_NAME="1.3.H16-Standard"
         APK_FILENAME="DriveOS-Launcher-Standard-v1.3-android7.1+.apk"
         ;;
     *)

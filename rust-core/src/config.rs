@@ -105,6 +105,10 @@ pub struct LauncherConfig {
     pub map_package: String,
     pub map_label: String,
     pub auto_launch_map: bool,
+    pub auto_check_ota: bool,
+    /// Car Stereo Edition: keep the head unit's native Bluetooth Audio app/service alive in background
+    /// across Cold Boot / Restart and ACC OFF -> ACC ON (fixes silent BT A2DP on Alpha Finnix T7 2K / MTK / TS / FYT / XYAuto).
+    pub keep_bt_audio_bg: bool,
     pub bt_phone_package: String,
     pub bt_phone_label: String,
     pub bt_music_package: String,
@@ -113,6 +117,7 @@ pub struct LauncherConfig {
     pub brand_title: String,
     pub use_24h: bool,
     pub use_celsius: bool,
+    pub eq_enabled: bool,
     pub eq_preset: i32,
     pub eq_bands: [i32; EQ_BAND_COUNT], // -100 to +100 (-12dB..+12dB)
     pub bass_boost: i32,                // 0 to 100
@@ -125,6 +130,12 @@ pub struct LauncherConfig {
     pub custom_virt_2: i32,
     /// Standard Edition Over-Volume ceiling: 0 = Auto (per-device), 100 = Off, or 150/200/250/300/400.
     pub over_volume_max_pct: i32,
+    /// Ultra-Lightweight Video Live Wallpaper (HL8): default OFF (0 overhead), video-only,
+    /// fps 0=Auto / 30 / 60, res 0=Auto / 1=Original / 2=360p / 3=480p / 4=720p / 5=1080p / 6=4K.
+    pub live_wp_enabled: bool,
+    pub live_wp_source: i32,
+    pub live_wp_fps: i32,
+    pub live_wp_res: i32,
 }
 
 impl Default for LauncherConfig {
@@ -144,6 +155,10 @@ impl Default for LauncherConfig {
             map_package: String::new(),
             map_label: String::new(),
             auto_launch_map: false,
+            // Lightweight zero-body HEAD auto update check enabled by default (toggleable in Settings -> General)
+            auto_check_ota: true,
+            // Car Stereo Edition: keep OEM BT Audio service/app alive in background across Boot & ACC cycles
+            keep_bt_audio_bg: true,
             bt_phone_package: String::new(),
             bt_phone_label: String::new(),
             bt_music_package: String::new(),
@@ -152,17 +167,23 @@ impl Default for LauncherConfig {
             brand_title: "Driver-os".to_string(),
             use_24h: true,
             use_celsius: true,
+            // Built-in EQ defaults to OFF so native hardware/software DSP curves are NEVER dropped or over-driven on launch!
+            eq_enabled: false,
             eq_preset: 0,
             eq_bands: [0; EQ_BAND_COUNT],
-            bass_boost: 30,
-            virtualizer: 20,
+            bass_boost: 0,
+            virtualizer: 0,
             custom_eq_1: [0; EQ_BAND_COUNT],
-            custom_bass_1: 30,
-            custom_virt_1: 20,
+            custom_bass_1: 0,
+            custom_virt_1: 0,
             custom_eq_2: [0; EQ_BAND_COUNT],
-            custom_bass_2: 30,
-            custom_virt_2: 20,
+            custom_bass_2: 0,
+            custom_virt_2: 0,
             over_volume_max_pct: 0, // Auto per-model ceiling
+            live_wp_enabled: false,
+            live_wp_source: 1, // Video-only Live Wallpaper
+            live_wp_fps: 0,    // 0 = Auto from RAM profile (30 Low-RAM / 60 Standard), 30, or 60
+            live_wp_res: 0,    // 0=Auto, 1=Original, 2=360p, 3=480p, 4=720p, 5=1080p, 6=4K
         }
     }
 }
@@ -232,6 +253,8 @@ impl LauncherConfig {
         out.push_str(&format!("map_package={}\n", escape(&self.map_package)));
         out.push_str(&format!("map_label={}\n", escape(&self.map_label)));
         out.push_str(&format!("auto_launch_map={}\n", if self.auto_launch_map { 1 } else { 0 }));
+        out.push_str(&format!("auto_check_ota={}\n", if self.auto_check_ota { 1 } else { 0 }));
+        out.push_str(&format!("keep_bt_audio_bg={}\n", if self.keep_bt_audio_bg { 1 } else { 0 }));
         out.push_str(&format!("bt_phone_package={}\n", escape(&self.bt_phone_package)));
         out.push_str(&format!("bt_phone_label={}\n", escape(&self.bt_phone_label)));
         out.push_str(&format!("bt_music_package={}\n", escape(&self.bt_music_package)));
@@ -240,6 +263,7 @@ impl LauncherConfig {
         out.push_str(&format!("brand_title={}\n", escape(&self.brand_title)));
         out.push_str(&format!("use_24h={}\n", if self.use_24h { 1 } else { 0 }));
         out.push_str(&format!("use_celsius={}\n", if self.use_celsius { 1 } else { 0 }));
+        out.push_str(&format!("eq_enabled={}\n", if self.eq_enabled { 1 } else { 0 }));
         out.push_str(&format!("eq_preset={}\n", self.eq_preset));
         out.push_str(&format!("eq_bands={}\n", format_eq_bands(&self.eq_bands)));
         out.push_str(&format!("bass_boost={}\n", self.bass_boost));
@@ -251,6 +275,10 @@ impl LauncherConfig {
         out.push_str(&format!("custom_bass_2={}\n", self.custom_bass_2));
         out.push_str(&format!("custom_virt_2={}\n", self.custom_virt_2));
         out.push_str(&format!("over_volume_max_pct={}\n", self.over_volume_max_pct));
+        out.push_str(&format!("live_wp_enabled={}\n", if self.live_wp_enabled { 1 } else { 0 }));
+        out.push_str(&format!("live_wp_source={}\n", self.live_wp_source.clamp(0, 1)));
+        out.push_str(&format!("live_wp_fps={}\n", self.live_wp_fps));
+        out.push_str(&format!("live_wp_res={}\n", self.live_wp_res.clamp(0, 6)));
 
         for (i, slot) in self.home_slots.iter().enumerate() {
             if let Some(s) = slot {
@@ -304,6 +332,8 @@ impl LauncherConfig {
                 "map_package" => cfg.map_package = unescape(v),
                 "map_label" => cfg.map_label = unescape(v),
                 "auto_launch_map" => cfg.auto_launch_map = v == "1",
+                "auto_check_ota" => cfg.auto_check_ota = v == "1",
+                "keep_bt_audio_bg" => cfg.keep_bt_audio_bg = v == "1",
                 "bt_phone_package" => cfg.bt_phone_package = unescape(v),
                 "bt_phone_label" => cfg.bt_phone_label = unescape(v),
                 "bt_music_package" => cfg.bt_music_package = unescape(v),
@@ -321,6 +351,7 @@ impl LauncherConfig {
                 }
                 "use_24h" => cfg.use_24h = v == "1",
                 "use_celsius" => cfg.use_celsius = v == "1",
+                "eq_enabled" => cfg.eq_enabled = v == "1",
                 "eq_preset" => {
                     if let Ok(n) = v.parse::<i32>() {
                         cfg.eq_preset = n.clamp(0, 8);
@@ -374,6 +405,22 @@ impl LauncherConfig {
                 "over_volume_max_pct" => {
                     if let Ok(n) = v.parse::<i32>() {
                         cfg.over_volume_max_pct = if n <= 0 { 0 } else { n.clamp(100, 400) };
+                    }
+                }
+                "live_wp_enabled" => cfg.live_wp_enabled = v == "1",
+                "live_wp_source" => {
+                    // Video-only mode in HL8+
+                    let _ = v;
+                    cfg.live_wp_source = 1;
+                }
+                "live_wp_fps" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.live_wp_fps = if n == 30 || n == 60 { n } else { 0 };
+                    }
+                }
+                "live_wp_res" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.live_wp_res = n.clamp(0, 6);
                     }
                 }
                 _ => {

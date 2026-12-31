@@ -40,6 +40,10 @@ public final class NativeBridge {
     public static final int ACTION_OPEN_WIFI = 24;
     public static final int ACTION_OTA_ACTION = 25;
     public static final int ACTION_SET_OVER_VOLUME_MAX = 26;
+    public static final int ACTION_SET_AUTO_OTA = 27;
+    public static final int ACTION_SET_LIVE_WALLPAPER = 28;
+    public static final int ACTION_PICK_LIVE_VIDEO = 29;
+    public static final int ACTION_SET_KEEP_BT_AUDIO_BG = 30;
 
     public static final String INTERNAL_CARPLAY_PKG = "internal://carplay";
     public static final String INTERNAL_ANDROID_AUTO_PKG = "internal://android_auto";
@@ -68,6 +72,8 @@ public final class NativeBridge {
     public static native boolean nativeOnBackPressed();
 
     public static native void nativeWakeScreen();
+
+    public static native void nativeOpenAppDrawer();
 
     public static native void nativeSetCustomBgImage(String filePath);
 
@@ -125,6 +131,20 @@ public final class NativeBridge {
             String currentVersion,
             String latestVersion,
             String message);
+
+    public static native void nativeUpdateDetectedDsp(
+            boolean detected,
+            String name,
+            String detail,
+            String pkg);
+
+    public static native void nativeUpdateLiveWallpaperHardware(
+            boolean isLowRam,
+            String ramLabel,
+            boolean hasVideo,
+            boolean trimFallback);
+
+    public static native void nativeOnLiveVideoReady(boolean activateNow);
 
     public static native String nativePollAction();
 

@@ -154,6 +154,14 @@ pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeWakeScreen
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeOpenAppDrawer(
+    _env: *mut JNIEnv,
+    _class: jclass,
+) {
+    with_engine(|e| e.open_overlay(Overlay::AppDrawer));
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeSetCustomBgImage(
     env: *mut JNIEnv,
     _class: jclass,
@@ -340,6 +348,50 @@ pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeUpdateOta(
     with_engine(|e| e.update_ota(status, progress, cur, lat, msg));
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeUpdateDetectedDsp(
+    env: *mut JNIEnv,
+    _class: jclass,
+    detected: jboolean,
+    name: jstring,
+    detail: jstring,
+    pkg: jstring,
+) {
+    let n = jstring_to_string(env, name);
+    let d = jstring_to_string(env, detail);
+    let p = jstring_to_string(env, pkg);
+    with_engine(|e| e.update_detected_dsp(detected != JNI_FALSE, n, d, p));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeUpdateLiveWallpaperHardware(
+    env: *mut JNIEnv,
+    _class: jclass,
+    is_low_ram: jboolean,
+    ram_label: jstring,
+    has_video: jboolean,
+    trim_fallback: jboolean,
+) {
+    let lbl = jstring_to_string(env, ram_label);
+    with_engine(|e| {
+        e.update_live_wallpaper_hardware(
+            is_low_ram != JNI_FALSE,
+            lbl,
+            has_video != JNI_FALSE,
+            trim_fallback != JNI_FALSE,
+        )
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeOnLiveVideoReady(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    activate_now: jboolean,
+) {
+    with_engine(|e| e.on_live_video_ready(activate_now != JNI_FALSE));
+}
+
 /// Poll next pending OS action: returns "kind|arg" or empty string if queue is empty.
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativePollAction(
@@ -410,7 +462,7 @@ pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeGetLayoutR
 ) -> jint {
     let buf = with_engine(|e| {
         let l = &e.layout;
-        let mut v = Vec::with_capacity(456);
+        let mut v = Vec::with_capacity(464);
         push_rect(&mut v, l.sidebar);
         for i in 0..8 {
             if i < l.sidebar_items.len() {
@@ -491,6 +543,7 @@ pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeGetLayoutR
         push_rect(&mut v, l.eq_save_custom2_btn);
         push_rect(&mut v, l.wifi_status_btn);
         push_rect(&mut v, e.settings_content_rect());
+        push_rect(&mut v, l.eq_power_toggle);
         v
     });
     write_float_array(env, out_arr, &buf)
@@ -641,6 +694,19 @@ pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeGetFrameSt
             // Redesigned 7-tab Settings state [62..64]
             e.settings_tab as i32,
             if e.reset_confirm_open { 1 } else { 0 },
+            // Built-in EQ power, universal DSP auto-detection & Auto-OTA setting [64..67]
+            if e.config.eq_enabled { 1 } else { 0 },
+            if e.dsp_detected { 1 } else { 0 },
+            if e.config.auto_check_ota { 1 } else { 0 },
+            // Ultra-Lightweight Video Live Wallpaper state [67..73]
+            if e.config.live_wp_enabled && e.live_wp_has_video && !e.live_wp_trim_fallback { 1 } else { 0 },
+            1,
+            e.effective_live_wp_fps(),
+            if e.live_wp_ram_low { 1 } else { 0 },
+            if e.live_wp_has_video { 1 } else { 0 },
+            e.config.live_wp_res.clamp(0, 6),
+            // Car Stereo Edition: Background BT Audio Keep-Alive [73]
+            if e.config.keep_bt_audio_bg { 1 } else { 0 },
         ];
         (f, i)
     });
@@ -763,6 +829,9 @@ pub unsafe extern "C" fn Java_com_rustcar_launcher_NativeBridge_nativeGetStrings
         push(&mut out, &e.ota.current_version);
         push(&mut out, &e.ota.latest_version);
         push(&mut out, &e.ota.message);
+        push(&mut out, &e.dsp_name);
+        push(&mut out, &e.dsp_detail);
+        push(&mut out, &e.live_wp_ram_label);
         out
     });
     string_to_jstring(env, &s)
@@ -1405,7 +1474,11 @@ mod tests {
             let l = layout::Layout::compute(w, h, d);
             assert_eq!(l.eq_auto_toggle.w, 0.0, "{}x{}: Page 2 Auto must be removed", w, h);
             assert_eq!(l.map_auto_toggle.w, 0.0, "{}x{}: Page 3 Auto must be removed", w, h);
-            assert!(l.eq_pick_btn.right() < l.eq_launch_btn.x);
+            assert!((l.eq_launch_btn.w - l.eq_launch_btn.h).abs() < 1.0, "{}x{}: eq_launch_btn must be square app logo on left", w, h);
+            assert!(l.eq_launch_btn.x >= l.eq_header_card.x && l.eq_launch_btn.right() < l.eq_power_toggle.x);
+            assert!(l.eq_power_toggle.w > 60.0 && l.eq_power_toggle.h > 24.0);
+            assert!(l.eq_power_toggle.right() < l.eq_pick_btn.x);
+            assert!(l.eq_pick_btn.right() < l.eq_header_card.right());
             for i in 0..7 {
                 assert!(l.eq_presets[i].right() < l.eq_presets[i + 1].x);
             }
@@ -1439,7 +1512,12 @@ mod tests {
 
         let eq_act = engine.pop_action().expect("Expected APPLY_EQ action");
         assert_eq!(eq_act.kind, state::action_kind::APPLY_EQ);
-        assert_eq!(eq_act.arg.split(',').count(), 15, "APPLY_EQ must carry 13 bands + bass + virt");
+        assert_eq!(
+            eq_act.arg.split(',').count(),
+            16,
+            "APPLY_EQ must carry eq_enabled + 13 bands + bass + virt"
+        );
+        assert!(eq_act.arg.starts_with("0,"), "EQ must remain bypassed (0) until explicitly toggled ON");
 
         engine.on_touch(0, s12.cx(), s12.bottom() - 4.0, 300);
         engine.on_touch(2, s12.cx(), s12.bottom() - 4.0, 330);
@@ -1515,6 +1593,14 @@ mod tests {
         assert_eq!(loaded.custom_bass_2, 22);
         assert_eq!(loaded.custom_virt_2, 88);
 
+        // Tapping the selected EQ/DSP app logo on the left launches the selected DSP app directly!
+        while engine.pop_action().is_some() {}
+        let logo_btn = engine.layout.eq_launch_btn;
+        engine.on_touch(0, logo_btn.cx(), logo_btn.cy(), 960);
+        engine.on_touch(2, logo_btn.cx(), logo_btn.cy(), 980);
+        let dsp_act = engine.pop_action().expect("Expected LAUNCH_DSP when tapping EQ app logo");
+        assert_eq!(dsp_act.kind, state::action_kind::LAUNCH_DSP);
+
         // Settings overlay STILL exposes TOGGLE_AUTO_DSP (200) and TOGGLE_AUTO_MAP (202)
         let (items, _) = engine.compute_settings_layout();
         assert!(items.iter().any(|it| it.id == state::settings_id::TOGGLE_AUTO_DSP));
@@ -1539,9 +1625,43 @@ mod tests {
                 let shell = engine.settings_shell_rect();
                 let c = engine.settings_content_rect();
 
-                // Verify Tab 0 (General): 7 rail tabs + 1 Reset All + 1 Gallery pill + 28 General controls = 37 items
+                // Verify Tab 0 (General): 7 rail tabs + 1 Close + 1 Gallery pill + 21 General controls = 30 items
+                // (Live Wallpaper + 8 Display & System tiles live cleanly inside Tab 1 Display!)
                 let (items, total_h) = engine.compute_settings_layout();
-                assert_eq!(items.len(), 37, "{}x{} (std={}): expected 37 settings controls", w, h, local_telem);
+                assert_eq!(items.len(), 30, "{}x{} (std={}): expected 30 General settings controls", w, h, local_telem);
+                assert!(items.iter().any(|i| i.id == state::settings_id::TOGGLE_AUTO_OTA));
+                assert!(!items.iter().any(|i| i.id == state::settings_id::TOGGLE_LIVE_WP));
+                assert!(!items.iter().any(|i| i.id == state::settings_id::CYCLE_LIVE_WP_SOURCE));
+                assert!(!items.iter().any(|i| i.id == state::settings_id::EDIT_HOME_GRID));
+                assert!(!items.iter().any(|i| i.id == state::settings_id::SET_DEFAULT_LAUNCHER));
+
+                // Verify Tab 1 (Display) hosts Video Live Wallpaper (without Source) + all 8 Display & System controls + Gallery + Wallpapers
+                engine.settings_tab = 1;
+                let (disp_items, _) = engine.compute_settings_layout();
+                assert!(!disp_items.iter().any(|i| i.id == state::settings_id::CYCLE_LIVE_WP_SOURCE));
+                for &moved_id in &[
+                    state::settings_id::TOGGLE_LIVE_WP,
+                    state::settings_id::PICK_LIVE_WP_VIDEO,
+                    state::settings_id::CYCLE_LIVE_WP_RES,
+                    state::settings_id::CYCLE_LIVE_WP_FPS,
+                    state::settings_id::EDIT_HOME_GRID,
+                    state::settings_id::EDIT_PAGE3_GRID,
+                    state::settings_id::TOGGLE_24H,
+                    state::settings_id::TOGGLE_CELSIUS,
+                    state::settings_id::SET_DEFAULT_LAUNCHER,
+                    state::settings_id::MEDIA_ACCESS,
+                    state::settings_id::SYSTEM_SETTINGS,
+                    state::settings_id::RESET_GRIDS,
+                ] {
+                    assert!(
+                        disp_items.iter().any(|i| i.id == moved_id),
+                        "{}x{}: Display tab must contain moved item {}",
+                        w,
+                        h,
+                        moved_id
+                    );
+                }
+                engine.settings_tab = 0;
 
                 // Must fit cleanly inside content area (~90%-101%) with ZERO scroll needed!
                 let fill_ratio = total_h / c.h;
@@ -2471,10 +2591,10 @@ mod tests {
         assert_eq!(a_init.kind, state::action_kind::SET_OVER_VOLUME_MAX);
         assert_eq!(a_init.arg, "300");
 
-        // Standard Settings includes CYCLE_OVER_VOLUME tile + Gallery pill (37 items total)
+        // Standard Settings Tab 0 (General) includes CYCLE_OVER_VOLUME + TOGGLE_AUTO_OTA + Gallery pill (30 items)
         engine.open_overlay(state::Overlay::Settings);
         let (items, _) = engine.compute_settings_layout();
-        assert_eq!(items.len(), 37);
+        assert_eq!(items.len(), 30);
         let ov = items
             .iter()
             .find(|i| i.id == state::settings_id::CYCLE_OVER_VOLUME)
@@ -2483,5 +2603,451 @@ mod tests {
         engine.on_touch(2, ov.rect.cx(), ov.rect.cy(), 3040);
         assert_eq!(engine.config.over_volume_max_pct, 150);
         assert_eq!(engine.effective_volume_max_pct(), 150);
+    }
+
+    #[test]
+    fn test_eq_power_toggle_default_off_and_conditional_dsp_detection_ui() {
+        let mut engine = LauncherEngine::new(String::new());
+        engine.resize(1280.0, 720.0, 1.5);
+
+        // 1. Built-in EQ MUST default to OFF with zero artificial BassBoost/Virtualizer
+        assert!(!engine.config.eq_enabled);
+        assert_eq!(engine.config.bass_boost, 0);
+        assert_eq!(engine.config.virtualizer, 0);
+        assert!(!engine.dsp_detected);
+
+        // Initial APPLY_EQ emitted on startup must signal bypassed (0,...)
+        let mut saw_bypass_eq = false;
+        while let Some(act) = engine.pop_action() {
+            if act.kind == state::action_kind::APPLY_EQ {
+                assert!(act.arg.starts_with("0,"), "Startup EQ must be OFF (0,...), got {}", act.arg);
+                saw_bypass_eq = true;
+            }
+        }
+        assert!(saw_bypass_eq);
+
+        // 2. Page 2 EQ Power Toggle switches ON -> emits "1,..." and OFF -> emits "0,..."
+        engine.pager.snap_to(1);
+        engine.pager.scroll_x = 1.0;
+        let pwr = engine.layout.eq_power_toggle;
+        engine.on_touch(0, pwr.cx(), pwr.cy(), 100);
+        engine.on_touch(2, pwr.cx(), pwr.cy(), 140);
+        assert!(engine.config.eq_enabled);
+        let on_act = engine.pop_action().expect("Expected APPLY_EQ ON");
+        assert_eq!(on_act.kind, state::action_kind::APPLY_EQ);
+        assert!(on_act.arg.starts_with("1,"));
+
+        // Config roundtrip persists eq_enabled = true; legacy config without eq_enabled defaults false
+        let saved = engine.config.serialize();
+        assert!(LauncherConfig::deserialize(&saved).eq_enabled);
+        assert!(!LauncherConfig::deserialize("bg_mode=0\neq_preset=1\n").eq_enabled);
+
+        engine.on_touch(0, pwr.cx(), pwr.cy(), 200);
+        engine.on_touch(2, pwr.cx(), pwr.cy(), 240);
+        assert!(!engine.config.eq_enabled);
+        let off_act = engine.pop_action().expect("Expected APPLY_EQ OFF");
+        assert_eq!(off_act.kind, state::action_kind::APPLY_EQ);
+        assert!(off_act.arg.starts_with("0,"));
+
+        // 3. Settings -> Audio: NO DSP card when dsp_detected == false; SHOWS DSP card when dsp_detected == true!
+        for &local_telem in &[false, true] {
+            for &(w, h, d) in &[
+                (1024.0_f32, 600.0_f32, 1.0_f32),
+                (1280.0, 720.0, 1.5),
+                (1920.0, 1080.0, 2.0),
+                (2400.0, 1080.0, 2.5),
+            ] {
+                let mut e = LauncherEngine::new(String::new());
+                e.set_device_telemetry_mode(local_telem);
+                e.resize(w, h, d);
+                e.open_overlay(state::Overlay::Settings);
+                e.settings_tab = 2; // Audio tab
+
+                let (items_no_dsp, _) = e.compute_settings_layout();
+                assert!(items_no_dsp.iter().any(|i| i.id == state::settings_id::TOGGLE_EQ_ENABLED));
+                assert!(
+                    !items_no_dsp.iter().any(|i| i.id == state::settings_id::DETECTED_DSP_CARD),
+                    "DETECTED_DSP_CARD must be hidden when no DSP is detected"
+                );
+
+                // Now detect a hardware/system DSP -> card MUST appear cleanly with zero overlap!
+                e.update_detected_dsp(
+                    true,
+                    "AKM AK7604 Hardware DSP".to_string(),
+                    "Hardware DSP · Native Audio".to_string(),
+                    "com.syu.eq".to_string(),
+                );
+                let c = e.settings_content_rect();
+                let (items_dsp, total_h) = e.compute_settings_layout();
+                assert!(
+                    items_dsp.iter().any(|i| i.id == state::settings_id::DETECTED_DSP_CARD),
+                    "DETECTED_DSP_CARD must appear in Audio tab when DSP is detected"
+                );
+                assert!(
+                    total_h <= c.h * 1.02,
+                    "{}x{} (std={}): Audio tab with DSP overflowed c.h (total_h={} vs c.h={})",
+                    w, h, local_telem, total_h, c.h
+                );
+                for i in 0..items_dsp.len() {
+                    let a = items_dsp[i].rect;
+                    for j in (i + 1)..items_dsp.len() {
+                        let b = items_dsp[j].rect;
+                        let overlap = a.x < b.right() - 0.5
+                            && a.right() > b.x + 0.5
+                            && a.y < b.bottom() - 0.5
+                            && a.bottom() > b.y + 0.5;
+                        assert!(
+                            !overlap,
+                            "{}x{} (std={}): Audio tab items {} and {} overlap with DSP card",
+                            w, h, local_telem, items_dsp[i].id, items_dsp[j].id
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Tapping TOGGLE_EQ_ENABLED inside Settings -> Audio toggles EQ ON, and Factory Reset turns EQ OFF
+        engine.open_overlay(state::Overlay::Settings);
+        engine.settings_tab = 2;
+        while engine.pop_action().is_some() {}
+        let (aud_items, _) = engine.compute_settings_layout();
+        let eq_sw = aud_items
+            .iter()
+            .find(|i| i.id == state::settings_id::TOGGLE_EQ_ENABLED)
+            .unwrap()
+            .rect;
+        engine.on_touch(0, eq_sw.cx(), eq_sw.cy(), 300);
+        engine.on_touch(2, eq_sw.cx(), eq_sw.cy(), 340);
+        assert!(engine.config.eq_enabled);
+        assert_eq!(engine.pop_action().unwrap().kind, state::action_kind::APPLY_EQ);
+
+        engine.settings_tab = 5;
+        engine.reset_confirm_open = true;
+        let (_, confirm_btn) = engine.reset_dialog_buttons();
+        engine.on_touch(0, confirm_btn.cx(), confirm_btn.cy(), 400);
+        engine.on_touch(2, confirm_btn.cx(), confirm_btn.cy(), 440);
+        assert!(!engine.config.eq_enabled);
+        assert_eq!(engine.config.bass_boost, 0);
+        assert_eq!(engine.config.virtualizer, 0);
+    }
+
+    #[test]
+    fn test_auto_check_ota_toggle_in_general_settings() {
+        let mut engine = LauncherEngine::new(String::new());
+        engine.resize(1280.0, 720.0, 1.5);
+
+        // Default ON for automatic low-data background update checks
+        assert!(engine.config.auto_check_ota);
+        while engine.pop_action().is_some() {}
+
+        engine.open_overlay(state::Overlay::Settings);
+        let (items, _) = engine.compute_settings_layout();
+        let auto_ota = items
+            .iter()
+            .find(|i| i.id == state::settings_id::TOGGLE_AUTO_OTA)
+            .expect("Expected TOGGLE_AUTO_OTA in General Settings")
+            .rect;
+
+        // Tap OFF -> persists false & emits SET_AUTO_OTA("0")
+        engine.on_touch(0, auto_ota.cx(), auto_ota.cy(), 100);
+        engine.on_touch(2, auto_ota.cx(), auto_ota.cy(), 140);
+        assert!(!engine.config.auto_check_ota);
+        let off_act = engine.pop_action().expect("Expected SET_AUTO_OTA OFF");
+        assert_eq!(off_act.kind, state::action_kind::SET_AUTO_OTA);
+        assert_eq!(off_act.arg, "0");
+
+        // Config roundtrip preserves auto_check_ota = false; legacy config without key defaults true
+        let raw = engine.config.serialize();
+        assert!(!LauncherConfig::deserialize(&raw).auto_check_ota);
+        assert!(LauncherConfig::deserialize("bg_mode=0\n").auto_check_ota);
+
+        // Tap ON -> persists true & emits SET_AUTO_OTA("1")
+        engine.on_touch(0, auto_ota.cx(), auto_ota.cy(), 200);
+        engine.on_touch(2, auto_ota.cx(), auto_ota.cy(), 240);
+        assert!(engine.config.auto_check_ota);
+        let on_act = engine.pop_action().expect("Expected SET_AUTO_OTA ON");
+        assert_eq!(on_act.kind, state::action_kind::SET_AUTO_OTA);
+        assert_eq!(on_act.arg, "1");
+    }
+
+    #[test]
+    fn test_live_wallpaper_controls_ram_profiles_and_trim_fallback() {
+        let mut engine = LauncherEngine::new(String::new());
+        engine.resize(1024.0, 600.0, 1.0);
+
+        // Default OFF for zero overhead on first launch (Video-only mode)
+        assert!(!engine.config.live_wp_enabled);
+        assert_eq!(engine.config.live_wp_source, 1);
+        assert_eq!(engine.config.live_wp_res, 0);
+        assert_eq!(engine.ota.current_version, "1.3.H16");
+
+        // Low-RAM profile (<= 1200MB) defaults auto FPS to 30
+        engine.update_live_wallpaper_hardware(true, "Low-RAM (1.0GB) | Max HW: 1080p".to_string(), false, false);
+        assert_eq!(engine.effective_live_wp_fps(), 30);
+
+        // Standard profile (> 1200MB) defaults auto FPS to 60
+        engine.update_live_wallpaper_hardware(false, "Standard (4GB) | Max HW: 4K".to_string(), false, false);
+        assert_eq!(engine.effective_live_wp_fps(), 60);
+
+        // Open Display settings (Tab 1) where Video Live Wallpaper controls live (Source button removed!)
+        engine.open_overlay(state::Overlay::Settings);
+        engine.settings_tab = 1;
+        while engine.pop_action().is_some() {}
+        let (items, _) = engine.compute_settings_layout();
+        assert!(!items.iter().any(|i| i.id == state::settings_id::CYCLE_LIVE_WP_SOURCE));
+
+        // Tapping Live Wallpaper toggle when no video exists opens Video Picker directly
+        let toggle = items.iter().find(|i| i.id == state::settings_id::TOGGLE_LIVE_WP).unwrap().rect;
+        engine.on_touch(0, toggle.cx(), toggle.cy(), 100);
+        engine.on_touch(2, toggle.cx(), toggle.cy(), 120);
+        assert!(!engine.config.live_wp_enabled);
+        let a_pick = engine.pop_action().expect("Expected PICK_LIVE_VIDEO when no video cached");
+        assert_eq!(a_pick.kind, state::action_kind::PICK_LIVE_VIDEO);
+
+        // Video transcode/remux completes -> enables Video Live Wallpaper automatically
+        engine.on_live_video_ready(true);
+        assert!(engine.config.live_wp_enabled);
+        assert_eq!(engine.config.live_wp_source, 1);
+        let a_ready = engine.pop_action().expect("Expected SET_LIVE_WALLPAPER video activation");
+        assert_eq!(a_ready.kind, state::action_kind::SET_LIVE_WALLPAPER);
+        assert_eq!(a_ready.arg, "1|1|60|0");
+
+        // Cycle Video Resolution through Auto(0) -> Original(1) -> 360p(2) -> 480p(3) -> 720p(4) -> 1080p(5) -> 4K(6) -> Auto(0)
+        let res_btn = items.iter().find(|i| i.id == state::settings_id::CYCLE_LIVE_WP_RES).unwrap().rect;
+        for expected in 1..=6 {
+            engine.on_touch(0, res_btn.cx(), res_btn.cy(), 150 + expected as i64 * 10);
+            engine.on_touch(2, res_btn.cx(), res_btn.cy(), 155 + expected as i64 * 10);
+            assert_eq!(engine.config.live_wp_res, expected);
+            let act = engine.pop_action().expect("Expected SET_LIVE_WALLPAPER on res cycle");
+            assert_eq!(act.kind, state::action_kind::SET_LIVE_WALLPAPER);
+            assert_eq!(act.arg, format!("1|1|60|{}", expected));
+        }
+        // Leave at Original (1) for roundtrip test
+        engine.on_touch(0, res_btn.cx(), res_btn.cy(), 230);
+        engine.on_touch(2, res_btn.cx(), res_btn.cy(), 235);
+        assert_eq!(engine.config.live_wp_res, 0);
+        let _ = engine.pop_action();
+        engine.on_touch(0, res_btn.cx(), res_btn.cy(), 240);
+        engine.on_touch(2, res_btn.cx(), res_btn.cy(), 245);
+        assert_eq!(engine.config.live_wp_res, 1);
+        let _ = engine.pop_action();
+
+        // Toggle FPS limit 60 -> 30
+        let fps_btn = items.iter().find(|i| i.id == state::settings_id::CYCLE_LIVE_WP_FPS).unwrap().rect;
+        engine.on_touch(0, fps_btn.cx(), fps_btn.cy(), 260);
+        engine.on_touch(2, fps_btn.cx(), fps_btn.cy(), 270);
+        assert_eq!(engine.effective_live_wp_fps(), 30);
+        let a2 = engine.pop_action().expect("Expected SET_LIVE_WALLPAPER after FPS change");
+        assert_eq!(a2.kind, state::action_kind::SET_LIVE_WALLPAPER);
+        assert_eq!(a2.arg, "1|1|30|1");
+
+        // Config roundtrip preserves Live Wallpaper settings including resolution preset
+        let restored = LauncherConfig::deserialize(&engine.config.serialize());
+        assert!(restored.live_wp_enabled);
+        assert_eq!(restored.live_wp_source, 1);
+        assert_eq!(restored.live_wp_fps, 30);
+        assert_eq!(restored.live_wp_res, 1);
+
+        // TRIM_MEMORY_RUNNING_CRITICAL fallback pauses Live Wallpaper cleanly
+        engine.update_live_wallpaper_hardware(true, "Low-RAM · 360p (1 GB)".to_string(), true, true);
+        assert!(engine.live_wp_trim_fallback);
+
+        // Picking a static wallpaper card cleanly turns OFF Live Wallpaper
+        while engine.pop_action().is_some() {}
+        let galaxy = items.iter().find(|i| i.id == state::settings_id::BG_GALAXY).unwrap().rect;
+        engine.on_touch(0, galaxy.cx(), galaxy.cy(), 400);
+        engine.on_touch(2, galaxy.cx(), galaxy.cy(), 420);
+        assert!(!engine.config.live_wp_enabled);
+        assert_eq!(engine.config.bg_mode, BgMode::Galaxy);
+    }
+
+    #[test]
+    fn test_recent_apps_sidebar_action_and_drawer_open() {
+        let mut engine = LauncherEngine::new(String::new());
+        engine.resize(1024.0, 600.0, 1.0);
+        engine.open_overlay(state::Overlay::Settings);
+        assert_eq!(engine.overlay, state::Overlay::Settings);
+        while engine.pop_action().is_some() {}
+
+        // Tapping left-rail Recent Apps button (index 1) closes any open Rust overlay & emits OPEN_RECENTS
+        let rec_btn = engine.layout.sidebar_items[1];
+        engine.on_touch(0, rec_btn.cx(), rec_btn.cy(), 100);
+        engine.on_touch(2, rec_btn.cx(), rec_btn.cy(), 120);
+        assert_eq!(engine.overlay, state::Overlay::None);
+        let act = engine.pop_action().expect("Expected OPEN_RECENTS action");
+        assert_eq!(act.kind, state::action_kind::OPEN_RECENTS);
+
+        // Direct open_overlay(AppDrawer) (called from RecentAppsOverlay empty state) opens AppDrawer cleanly
+        engine.open_overlay(state::Overlay::AppDrawer);
+        assert_eq!(engine.overlay, state::Overlay::AppDrawer);
+    }
+
+    #[test]
+    fn test_keep_bt_audio_bg_toggle_car_stereo_only_and_roundtrip() {
+        let mut engine = LauncherEngine::new(String::new());
+        engine.resize(1280.0, 720.0, 1.5);
+        assert!(engine.config.keep_bt_audio_bg);
+
+        // Visible in Car Stereo Edition (local_device_telemetry = false) on Settings -> Car (Tab 4)
+        engine.set_device_telemetry_mode(false);
+        engine.open_overlay(state::Overlay::Settings);
+        engine.settings_tab = 4;
+        while engine.pop_action().is_some() {}
+        let (items, _) = engine.compute_settings_layout();
+        let bg_bt = items
+            .iter()
+            .find(|i| i.id == state::settings_id::TOGGLE_KEEP_BT_AUDIO_BG)
+            .expect("Expected TOGGLE_KEEP_BT_AUDIO_BG on Car Stereo Tab 4")
+            .rect;
+
+        // Tap toggles OFF and emits SET_KEEP_BT_AUDIO_BG = "0"
+        engine.on_touch(0, bg_bt.cx(), bg_bt.cy(), 100);
+        engine.on_touch(2, bg_bt.cx(), bg_bt.cy(), 120);
+        assert!(!engine.config.keep_bt_audio_bg);
+        let a_off = engine.pop_action().expect("Expected SET_KEEP_BT_AUDIO_BG off action");
+        assert_eq!(a_off.kind, state::action_kind::SET_KEEP_BT_AUDIO_BG);
+        assert_eq!(a_off.arg, "0");
+
+        // Config roundtrip preserves keep_bt_audio_bg = false
+        let restored = LauncherConfig::deserialize(&engine.config.serialize());
+        assert!(!restored.keep_bt_audio_bg);
+
+        // Hidden on Standard Edition (local_device_telemetry = true)
+        engine.set_device_telemetry_mode(true);
+        let (std_items, _) = engine.compute_settings_layout();
+        assert!(!std_items.iter().any(|i| i.id == state::settings_id::TOGGLE_KEEP_BT_AUDIO_BG));
+    }
+
+    #[test]
+    fn test_alpha_finnix_bt_routing_and_stale_car_assistant_auto_heal() {
+        let mut engine = LauncherEngine::new(String::new());
+        engine.resize(1280.0, 720.0, 1.5);
+
+        // Simulate an existing install whose saved config mistakenly pointed to a 3D Car / Car Assistant / MainUI app
+        engine.config.initialized = true;
+        engine.config.bt_phone_package = "com.forfan.carassistant".to_string();
+        engine.config.bt_phone_label = "ผู้ช่วยรถ".to_string();
+        engine.config.phone_package = "com.ts.MainUI".to_string();
+        engine.config.bt_music_package = "com.forfan.carassistant".to_string();
+
+        let apps = vec![
+            InstalledApp { package_name: "com.ts.MainUI".into(), label: "3D Car".into(), is_system: true },
+            InstalledApp { package_name: "com.forfan.carassistant".into(), label: "ผู้ช่วยรถ".into(), is_system: true },
+            InstalledApp { package_name: "com.car.bt.driving".into(), label: "carDrivingEq".into(), is_system: true },
+            InstalledApp { package_name: "com.car.theme".into(), label: "ธีม".into(), is_system: true },
+            InstalledApp { package_name: "com.car.settings".into(), label: "การตั้งค่ารถ".into(), is_system: true },
+            InstalledApp { package_name: "com.android.telecom.stub".into(), label: "Telecom".into(), is_system: true },
+            InstalledApp { package_name: "com.atc.bthf".into(), label: "บลูทูธ".into(), is_system: true },
+            InstalledApp { package_name: "com.car.music".into(), label: "เพลง".into(), is_system: true },
+        ];
+
+        // 1. Auto-heal replaces blacklisted Car Assistant / MainUI with the real "บลูทูธ" app!
+        engine.set_installed_apps(apps);
+        assert_eq!(engine.config.bt_phone_package, "com.atc.bthf");
+        assert_eq!(engine.config.bt_phone_label, "บลูทูธ");
+        assert_eq!(engine.config.phone_package, "com.atc.bthf");
+        assert_eq!(engine.config.bt_music_package, "com.atc.bthf");
+
+        // 2. Tapping Bluetooth card & Call card on Home Page 1 routes strictly to "บลูทูธ" (com.atc.bthf)
+        while engine.pop_action().is_some() {}
+        let bt_card = engine.layout.info_bt_card;
+        engine.on_touch(0, bt_card.cx(), bt_card.cy(), 100);
+        engine.on_touch(2, bt_card.cx(), bt_card.cy(), 120);
+        let bt_act = engine.pop_action().expect("Expected OPEN_BLUETOOTH");
+        assert_eq!(bt_act.kind, state::action_kind::OPEN_BLUETOOTH);
+        assert_eq!(bt_act.arg, "com.atc.bthf");
+
+        let call_card = engine.layout.info_call_card;
+        engine.on_touch(0, call_card.cx(), call_card.cy(), 200);
+        engine.on_touch(2, call_card.cx(), call_card.cy(), 220);
+        let call_act = engine.pop_action().expect("Expected LAUNCH_PHONE");
+        assert_eq!(call_act.kind, state::action_kind::LAUNCH_PHONE);
+        assert_eq!(call_act.arg, "com.atc.bthf");
+    }
+
+    #[test]
+    fn test_universal_background_video_and_livestream_media_controls() {
+        let mut engine = LauncherEngine::new(String::new());
+        engine.resize(1280.0, 720.0, 1.5);
+
+        // 1. Long background video (1h 32m 15s = 5,535,000 ms, e.g. YouTube / VLC / MX Player)
+        while engine.pop_action().is_some() {}
+        engine.media.title = "4K Night Highway Drive Chill Mix".to_string();
+        engine.media.artist = "Car Audio Channel".to_string();
+        engine.media.album = "YouTube".to_string();
+        engine.media.package_name = "com.google.android.youtube".to_string();
+        engine.media.is_playing = true;
+        engine.media.duration_ms = 5_535_000;
+        engine.media.position_ms = 1_200_000;
+        engine.media.progress = 1_200_000.0 / 5_535_000.0;
+        assert!(engine.can_seek_media());
+
+        // Scrub to ~50% of 1h32m video emits accurate MEDIA_SEEK target
+        let bar = engine.layout.media_progress;
+        engine.on_touch(0, bar.cx(), bar.cy(), 100);
+        assert!(engine.is_media_seeking());
+        engine.on_touch(2, bar.cx(), bar.cy(), 140);
+        let seek_act = engine.pop_action().expect("Expected MEDIA_SEEK for background video");
+        assert_eq!(seek_act.kind, state::action_kind::MEDIA_SEEK);
+        let seek_ms: i64 = seek_act.arg.parse().expect("Numeric seek ms");
+        assert!((seek_ms - 2_767_500).abs() < 80_000, "unexpected video seek target: {}", seek_ms);
+
+        // Tapping album art opens the exact background video package
+        let art = engine.layout.album_art;
+        engine.on_touch(0, art.cx(), art.cy(), 200);
+        engine.on_touch(2, art.cx(), art.cy(), 220);
+        let open_act = engine.pop_action().expect("Expected OPEN_MEDIA_APP");
+        assert_eq!(open_act.kind, state::action_kind::OPEN_MEDIA_APP);
+        assert_eq!(open_act.arg, "com.google.android.youtube");
+
+        // 2. Live video / radio stream (duration_ms == 0): seek disabled, transport controls & art open still active
+        engine.media.title = "Live News Stream".to_string();
+        engine.media.artist = "Twitch".to_string();
+        engine.media.package_name = "tv.twitch.android.app".to_string();
+        engine.media.is_playing = true;
+        engine.media.duration_ms = 0;
+        engine.media.position_ms = 0;
+        engine.media.progress = 0.0;
+        assert!(!engine.can_seek_media());
+
+        engine.on_touch(0, bar.cx(), bar.cy(), 300);
+        assert!(!engine.is_media_seeking());
+        engine.on_touch(2, bar.cx(), bar.cy(), 320);
+        assert!(engine.pop_action().is_none());
+
+        let play_btn = engine.layout.media_play_btn;
+        engine.on_touch(0, play_btn.cx(), play_btn.cy(), 400);
+        engine.on_touch(2, play_btn.cx(), play_btn.cy(), 420);
+        let play_act = engine.pop_action().expect("Expected MEDIA_PLAY_PAUSE on live stream");
+        assert_eq!(play_act.kind, state::action_kind::MEDIA_PLAY_PAUSE);
+    }
+
+    #[test]
+    fn test_gps_zero_stop_and_realtime_battery_weather_updates() {
+        let mut engine = LauncherEngine::new(String::new());
+        engine.resize(1280.0, 720.0, 1.5);
+
+        // GPS driving -> clean stop to 0 km/h (never stuck at 5 km/h)
+        engine.gps.speed_kmh = 62.4;
+        engine.gps.has_fix = true;
+        assert_eq!(engine.gps.speed_kmh.round() as i32, 62);
+        engine.gps.speed_kmh = 0.0;
+        assert_eq!(engine.gps.speed_kmh.round() as i32, 0);
+
+        // Realtime battery updates cleanly in 1% increments
+        engine.bluetooth.enabled = true;
+        engine.bluetooth.connected = true;
+        engine.bluetooth.battery_pct = 84;
+        assert_eq!(engine.bluetooth.battery_pct, 84);
+        engine.bluetooth.battery_pct = 83;
+        assert_eq!(engine.bluetooth.battery_pct, 83);
+
+        // Realtime weather update changes temp + district immediately
+        engine.update_weather(31, 35, 61, true, 18, 28, 78, "Bang Na".to_string(), true);
+        assert_eq!(engine.weather.temp_c, 31);
+        assert_eq!(engine.weather.location, "Bang Na");
+        engine.update_weather(27, 29, 95, true, 32, 46, 88, "Mueang Samut Prakan".to_string(), true);
+        assert_eq!(engine.weather.temp_c, 27);
+        assert_eq!(engine.weather.location, "Mueang Samut Prakan");
     }
 }

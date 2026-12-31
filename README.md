@@ -74,3 +74,7 @@ The signed universal APK is generated at `DriveOS-Launcher-CarStereo-v1.2-androi
 3. Open **Settings** (bottom-right gear icon on the dock, or long-press the top-left `Driver-os` logo) -> **Set Default Home** to make DriveOS Car Stereo your default launcher, and verify **Car BT** points to your head unit's built-in Bluetooth Phone app.
 4. *(Optional)* Tap **Settings -> Media Access** to grant Notification Listener permission for live track metadata, cover art, OEM BT status notifications, and seek control across all music apps.
 5. *(Optional)* Tap the left-rail **Recent Apps** button once and enable **DriveOS Recent Apps** in Android Accessibility Settings for one-tap native Recent Apps access.
+
+   ## Donate and Support Me
+   <img width="1029" height="1266" alt="1797034570021" src="https://github.com/user-attachments/assets/1b9c8271-52b0-4115-a392-8404c94df198" />
+

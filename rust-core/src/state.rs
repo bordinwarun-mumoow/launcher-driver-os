@@ -12,7 +12,7 @@ use crate::dsp_matcher::{
     build_default_home_slots, build_default_page3_slots, detect_best_android_auto_bridge_app,
     detect_best_bt_music_app, detect_best_bt_phone_app, detect_best_carplay_bridge_app,
     detect_best_dsp_app, detect_best_map_app, detect_best_phone_app, detect_best_voice_app,
-    InstalledApp,
+    is_blacklisted_non_bt_app, score_bt_phone_app, InstalledApp,
 };
 use crate::layout::{Layout, Rect};
 use crate::physics::{ListScroller, PagerPhysics};
@@ -93,6 +93,10 @@ pub mod action_kind {
     pub const OPEN_WIFI: i32 = 24;
     pub const OTA_ACTION: i32 = 25;
     pub const SET_OVER_VOLUME_MAX: i32 = 26;
+    pub const SET_AUTO_OTA: i32 = 27;
+    pub const SET_LIVE_WALLPAPER: i32 = 28;
+    pub const PICK_LIVE_VIDEO: i32 = 29;
+    pub const SET_KEEP_BT_AUDIO_BG: i32 = 30;
 }
 
 pub mod ota_status {
@@ -119,7 +123,7 @@ impl Default for OtaState {
         Self {
             status: ota_status::IDLE,
             progress: 0,
-            current_version: "1.3.4.h6".to_string(),
+            current_version: "1.3.H16".to_string(),
             latest_version: String::new(),
             message: "GitHub OTA · Tap to check".to_string(),
         }
@@ -350,6 +354,15 @@ pub mod settings_id {
     pub const PICK_BT_PHONE_APP: i32 = 204;
     pub const CYCLE_OVER_VOLUME: i32 = 205;
     pub const LAUNCH_WAVELET_EQ: i32 = 206;
+    pub const TOGGLE_EQ_ENABLED: i32 = 207;
+    pub const DETECTED_DSP_CARD: i32 = 208;
+    pub const TOGGLE_AUTO_OTA: i32 = 209;
+    pub const TOGGLE_LIVE_WP: i32 = 210;
+    pub const CYCLE_LIVE_WP_SOURCE: i32 = 211;
+    pub const PICK_LIVE_WP_VIDEO: i32 = 212;
+    pub const CYCLE_LIVE_WP_FPS: i32 = 213;
+    pub const CYCLE_LIVE_WP_RES: i32 = 214;
+    pub const TOGGLE_KEEP_BT_AUDIO_BG: i32 = 215;
 
     pub const EDIT_HOME_GRID: i32 = 300;
     pub const EDIT_PAGE3_GRID: i32 = 301;
@@ -395,6 +408,14 @@ pub struct LauncherEngine {
     pub gps: GpsState,
     pub ota: OtaState,
     pub local_device_telemetry: bool,
+    pub dsp_detected: bool,
+    pub dsp_name: String,
+    pub dsp_detail: String,
+    pub dsp_detected_pkg: String,
+    pub live_wp_ram_low: bool,
+    pub live_wp_ram_label: String,
+    pub live_wp_has_video: bool,
+    pub live_wp_trim_fallback: bool,
 
     pub volume_pct: i32,
     pub detected_over_volume_max_pct: i32,
@@ -448,6 +469,14 @@ impl LauncherEngine {
             gps: GpsState::default(),
             ota: OtaState::default(),
             local_device_telemetry: false,
+            dsp_detected: false,
+            dsp_name: String::new(),
+            dsp_detail: String::new(),
+            dsp_detected_pkg: String::new(),
+            live_wp_ram_low: false,
+            live_wp_ram_label: "Auto-Optimize Ready".to_string(),
+            live_wp_has_video: false,
+            live_wp_trim_fallback: false,
             volume_pct: 50,
             detected_over_volume_max_pct: 200,
             volume_osd_timer: 0.0,
@@ -469,9 +498,18 @@ impl LauncherEngine {
             pressed_sidebar: -1,
             actions: VecDeque::with_capacity(8),
         };
-        // Trigger initial background build (Pure Black #000000 on first launch!) and apply persisted EQ
+        // Trigger initial background build (Pure Black #000000 on first launch!), EQ state, and Auto-OTA setting
         engine.push_action(action_kind::REBUILD_BG, String::new());
         engine.emit_apply_eq();
+        engine.push_action(
+            action_kind::SET_AUTO_OTA,
+            if engine.config.auto_check_ota { "1".to_string() } else { "0".to_string() },
+        );
+        engine.push_action(
+            action_kind::SET_KEEP_BT_AUDIO_BG,
+            if engine.config.keep_bt_audio_bg { "1".to_string() } else { "0".to_string() },
+        );
+        engine.emit_live_wallpaper_state();
         engine
     }
 
@@ -497,24 +535,67 @@ impl LauncherEngine {
                 self.config.map_label = map.label.clone();
             }
         }
-        // Auto-detect OEM Android Car Stereo Bluetooth Phone & BT Music apps
-        if self.config.bt_phone_package.is_empty() {
+        // Auto-detect & auto-heal OEM Android Car Stereo Bluetooth Phone & BT Music apps
+        // (If an older install saved a blacklisted 3D Car / Car Assistant / MainUI / uninstalled package,
+        // heal it automatically after OTA without requiring a factory reset!)
+        let mut bt_config_healed = false;
+        let old_bt_phone = self.config.bt_phone_package.clone();
+        let bt_phone_valid = !old_bt_phone.is_empty()
+            && self.installed_apps.iter().any(|a| {
+                a.package_name == old_bt_phone && score_bt_phone_app(a) >= 45
+            });
+        if !bt_phone_valid {
             if let Some(bt) = detect_best_bt_phone_app(&self.installed_apps) {
+                if self.config.bt_phone_package != bt.package_name {
+                    bt_config_healed = true;
+                }
                 self.config.bt_phone_package = bt.package_name.clone();
                 self.config.bt_phone_label = bt.label.clone();
+            } else if !old_bt_phone.is_empty() {
+                self.config.bt_phone_package.clear();
+                self.config.bt_phone_label.clear();
+                bt_config_healed = true;
             }
         }
-        if self.config.bt_music_package.is_empty() {
+        let bt_music_valid = !self.config.bt_music_package.is_empty()
+            && self.config.bt_music_package != old_bt_phone
+            && self.installed_apps.iter().any(|a| {
+                a.package_name == self.config.bt_music_package
+                    && !is_blacklisted_non_bt_app(&a.package_name, &a.label)
+            })
+            || (!self.config.bt_music_package.is_empty()
+                && self.config.bt_music_package == self.config.bt_phone_package
+                && bt_phone_valid);
+        if !bt_music_valid {
             if let Some(btm) = detect_best_bt_music_app(&self.installed_apps) {
+                if self.config.bt_music_package != btm.package_name {
+                    bt_config_healed = true;
+                }
                 self.config.bt_music_package = btm.package_name.clone();
             } else if !self.config.bt_phone_package.is_empty() {
+                if self.config.bt_music_package != self.config.bt_phone_package {
+                    bt_config_healed = true;
+                }
                 self.config.bt_music_package = self.config.bt_phone_package.clone();
+            } else if !self.config.bt_music_package.is_empty() {
+                self.config.bt_music_package.clear();
+                bt_config_healed = true;
             }
         }
-        if self.config.phone_package.is_empty() {
+        let phone_pkg_valid = !self.config.phone_package.is_empty()
+            && self.installed_apps.iter().any(|a| {
+                a.package_name == self.config.phone_package && score_bt_phone_app(a) >= 45
+            });
+        if !phone_pkg_valid {
             if !self.config.bt_phone_package.is_empty() {
+                if self.config.phone_package != self.config.bt_phone_package {
+                    bt_config_healed = true;
+                }
                 self.config.phone_package = self.config.bt_phone_package.clone();
             } else if let Some(ph) = detect_best_phone_app(&self.installed_apps) {
+                if self.config.phone_package != ph.package_name {
+                    bt_config_healed = true;
+                }
                 self.config.phone_package = ph.package_name.clone();
             }
         }
@@ -531,6 +612,8 @@ impl LauncherEngine {
                 build_default_page3_slots(&self.installed_apps, &self.config.map_package);
             self.config.bg_mode = BgMode::PureBlack;
             self.config.initialized = true;
+            self.save_config();
+        } else if bt_config_healed {
             self.save_config();
         }
         self.update_overlay_max_scroll();
@@ -557,8 +640,13 @@ impl LauncherEngine {
         if !path.is_empty() {
             self.config.bg_image_path = path;
             self.config.bg_mode = BgMode::CustomImage;
+            let was_live = self.config.live_wp_enabled;
+            self.config.live_wp_enabled = false;
             self.save_config();
             self.push_action(action_kind::REBUILD_BG, String::new());
+            if was_live {
+                self.emit_live_wallpaper_state();
+            }
             self.show_toast("Wallpaper updated");
         }
     }
@@ -1226,7 +1314,27 @@ impl LauncherEngine {
         }
     }
 
+    fn toggle_eq_enabled(&mut self) {
+        self.config.eq_enabled = !self.config.eq_enabled;
+        self.save_config();
+        self.emit_apply_eq();
+        if self.config.eq_enabled {
+            if self.dsp_detected {
+                self.show_toast("Equalizer ON · Clip-Safe Headroom (External DSP Active)");
+            } else {
+                self.show_toast("Equalizer ON (13-Band Clip-Safe)");
+            }
+        } else {
+            self.show_toast("Equalizer OFF · Native DSP Passthrough");
+        }
+    }
+
     fn handle_page2_tap(&mut self, x: f32, y: f32) {
+        if self.layout.eq_power_toggle.contains(x, y) {
+            self.eq_save_mode = false;
+            self.toggle_eq_enabled();
+            return;
+        }
         if self.layout.eq_launch_btn.contains(x, y) {
             self.eq_save_mode = false;
             self.show_toast("Launching System DSP / EQ...");
@@ -1275,6 +1383,9 @@ impl LauncherEngine {
                 }
                 self.save_config();
                 self.emit_apply_eq();
+                if !self.config.eq_enabled {
+                    self.show_toast("Preset saved · Tap EQ: OFF to enable");
+                }
                 return;
             }
         }
@@ -1443,30 +1554,29 @@ impl LauncherEngine {
         let sec1_hdr = h * 0.050;
         let sec_hdr = h * 0.044;
         let sec_gap = h * 0.027;
-        let wp_h = h * 0.178;
-        let sw_h = h * 0.064;
         let row_h = h * 0.088;
-        let row_h2 = h * 0.090;
-        let ota_gap = h * 0.018;
         let ota_h = h * 0.118;
 
         let mut y = c.y;
 
         match self.settings_tab {
             0 => {
-                // === TAB 0: GENERAL (Exact 1:1 Approved Redesign Overview + Large Tap-Friendly Gallery Pill) ===
-                let sec1_hdr_0 = (h * 0.094).max(38.0).min(h * 0.115);
+                // === TAB 0: GENERAL (Appearance & Wallpaper + Automation & Apps + GitHub OTA) ===
+                let sec1_hdr_0 = (h * 0.098).max(38.0).min(h * 0.118);
                 let gal_gap = (h * 0.012).max(5.0);
                 let gal_h = (sec1_hdr_0 - gal_gap).max(32.0).min(sec1_hdr_0 - 2.0);
                 let gal_w_min = (gal_h * 3.6).min(c.w * 0.34);
                 let gal_w_max = (gal_h * 5.2).min(c.w * 0.34).max(gal_w_min);
                 let gal_w = (c.w * 0.25).max(gal_w_min).min(gal_w_max);
                 let gal_y = y + ((sec1_hdr_0 - gal_h - gal_gap * 0.6).max(0.0) * 0.5);
-                let wp_h_0 = h * 0.166;
-                let sec_gap_0 = h * 0.020;
-                let row_h_0 = h * 0.084;
-                let row_h2_0 = h * 0.085;
-                let ota_h_0 = h * 0.114;
+                let wp_h_0 = h * 0.228;
+                let sw_h_0 = h * 0.082;
+                let gap_y_0 = (h * 0.020).max(6.0);
+                let sec_gap_0 = h * 0.036;
+                let sec_hdr_0 = h * 0.050;
+                let row_h_0 = h * 0.116;
+                let ota_gap_0 = h * 0.040;
+                let ota_h_0 = h * 0.146;
 
                 items.push(SettingsHitItem {
                     id: settings_id::BG_GALLERY,
@@ -1495,30 +1605,39 @@ impl LauncherEngine {
                         rect: Rect::new(c.x + i as f32 * (card_w + gap_x), y, card_w, wp_h_0),
                     });
                 }
-                y += wp_h_0 + gap_y;
+                y += wp_h_0 + gap_y_0;
 
                 // 6 Tint Swatch Pills directly aligned beneath wallpaper cards
                 for i in 0..6 {
                     items.push(SettingsHitItem {
                         id: settings_id::SWATCH_BASE + i as i32,
-                        rect: Rect::new(c.x + i as f32 * (card_w + gap_x), y, card_w, sw_h),
+                        rect: Rect::new(c.x + i as f32 * (card_w + gap_x), y, card_w, sw_h_0),
                     });
                 }
-                y += sw_h + sec_gap_0 + sec_hdr;
+                y += sw_h_0 + sec_gap_0 + sec_hdr_0;
 
                 // Section 2: Automation & Apps
-                // Row 1: 2 equal-width switch cards (Auto-Open DSP, Auto-Open Map)
-                let auto_gap = (c.w * 0.019).max(10.0);
-                let half_w = (c.w - auto_gap) * 0.5;
+                // Row 1: 3 equal-width switch cards (Auto-Open DSP, Auto-Open Map, Auto Check Update)
+                let auto_gap = (c.w * 0.014).max(8.0);
+                let third_w = (c.w - auto_gap * 2.0) / 3.0;
                 items.push(SettingsHitItem {
                     id: settings_id::TOGGLE_AUTO_DSP,
-                    rect: Rect::new(c.x, y, half_w, row_h_0),
+                    rect: Rect::new(c.x, y, third_w, row_h_0),
                 });
                 items.push(SettingsHitItem {
                     id: settings_id::TOGGLE_AUTO_MAP,
-                    rect: Rect::new(c.x + half_w + auto_gap, y, half_w, row_h_0),
+                    rect: Rect::new(c.x + third_w + auto_gap, y, third_w, row_h_0),
                 });
-                y += row_h_0 + gap_y;
+                items.push(SettingsHitItem {
+                    id: settings_id::TOGGLE_AUTO_OTA,
+                    rect: Rect::new(
+                        c.x + (third_w + auto_gap) * 2.0,
+                        y,
+                        (c.right() - (c.x + (third_w + auto_gap) * 2.0)).max(80.0),
+                        row_h_0,
+                    ),
+                });
+                y += row_h_0 + gap_y_0;
 
                 // Row 2: 5 asymmetric cards matching exact preview ratios
                 // [DSP / EQ] [Wavelet] [Map App] [Phone App] [Over Vol / 13-Band EQ (wider amber highlight)]
@@ -1549,9 +1668,85 @@ impl LauncherEngine {
                     });
                     rx += w_i + r2_gap;
                 }
-                y += row_h_0 + sec_gap_0 + sec_hdr;
+                y += row_h_0 + ota_gap_0;
 
-                // Section 3: Display & System (2 rows x 4 proportional columns matching preview)
+                // Full-width GitHub OTA Software Update bar
+                items.push(SettingsHitItem {
+                    id: settings_id::OTA_UPDATE,
+                    rect: Rect::new(c.x, y, c.w, ota_h_0),
+                });
+                y += ota_h_0;
+            }
+            1 => {
+                // === TAB 1: DISPLAY (Appearance & Wallpaper + Custom Gallery + Video Live Wallpaper + 2x4 Display & System) ===
+                let wp_h_1 = h * 0.158;
+                let sw_h_1 = h * 0.058;
+                let gap_y_1 = (h * 0.015).max(5.0);
+                let gal_h_1 = h * 0.118;
+                let sec_gap_1 = h * 0.024;
+                let sec_hdr_1 = h * 0.042;
+                let lw_h_1 = h * 0.108;
+                let row_h_1 = h * 0.105;
+
+                y += sec1_hdr;
+                let card_w = (c.w - gap_x * 5.0) / 6.0;
+                let bg_ids = [
+                    settings_id::BG_BLACK,
+                    settings_id::BG_MIDNIGHT,
+                    settings_id::BG_CARBON,
+                    settings_id::BG_CRIMSON,
+                    settings_id::BG_EMERALD,
+                    settings_id::BG_GALAXY,
+                ];
+                for (i, &id) in bg_ids.iter().enumerate() {
+                    items.push(SettingsHitItem {
+                        id,
+                        rect: Rect::new(c.x + i as f32 * (card_w + gap_x), y, card_w, wp_h_1),
+                    });
+                }
+                y += wp_h_1 + gap_y_1;
+
+                for i in 0..6 {
+                    items.push(SettingsHitItem {
+                        id: settings_id::SWATCH_BASE + i as i32,
+                        rect: Rect::new(c.x + i as f32 * (card_w + gap_x), y, card_w, sw_h_1),
+                    });
+                }
+                y += sw_h_1 + gap_y_1;
+
+                // Custom Gallery Image Wallpaper Picker (tall, easy-to-tap full-width card)
+                items.push(SettingsHitItem {
+                    id: settings_id::BG_GALLERY,
+                    rect: Rect::new(c.x, y, c.w, gal_h_1),
+                });
+                y += gal_h_1 + sec_gap_1 + sec_hdr_1;
+
+                // Section 2: Video Live Wallpaper (Master Toggle, Video Picker, Resolution Auto..4K, FPS 30/60)
+                let lw_gap = (c.w * 0.012).max(7.0);
+                let lw_avail = c.w - lw_gap * 3.0;
+                let lw_weights = [0.34_f32, 0.24, 0.22, 0.20];
+                let lw_ids = [
+                    settings_id::TOGGLE_LIVE_WP,
+                    settings_id::PICK_LIVE_WP_VIDEO,
+                    settings_id::CYCLE_LIVE_WP_RES,
+                    settings_id::CYCLE_LIVE_WP_FPS,
+                ];
+                let mut lwx = c.x;
+                for i in 0..4 {
+                    let w_i = if i == 3 {
+                        (c.right() - lwx).max(72.0)
+                    } else {
+                        lw_avail * lw_weights[i]
+                    };
+                    items.push(SettingsHitItem {
+                        id: lw_ids[i],
+                        rect: Rect::new(lwx, y, w_i, lw_h_1),
+                    });
+                    lwx += w_i + lw_gap;
+                }
+                y += lw_h_1 + sec_gap_1 + sec_hdr_1;
+
+                // Section 3: Display & System (2 rows x 4 proportional columns)
                 let d_gap = (c.w * 0.0116).max(7.0);
                 let d_avail = c.w - d_gap * 3.0;
                 let d_weights = [0.276_f32, 0.244, 0.238, 0.242];
@@ -1579,90 +1774,32 @@ impl LauncherEngine {
                         };
                         items.push(SettingsHitItem {
                             id: row_ids[col],
-                            rect: Rect::new(dx, y, w_c, row_h2_0),
+                            rect: Rect::new(dx, y, w_c, row_h_1),
                         });
                         dx += w_c + d_gap;
                     }
-                    y += row_h2_0 + gap_y;
+                    y += row_h_1 + gap_y_1;
                 }
-                y = y - gap_y + ota_gap;
-
-                // Full-width GitHub OTA Software Update bar
-                items.push(SettingsHitItem {
-                    id: settings_id::OTA_UPDATE,
-                    rect: Rect::new(c.x, y, c.w, ota_h_0),
-                });
-                y += ota_h_0;
-            }
-            1 => {
-                // === TAB 1: DISPLAY (Wallpapers + Custom Gallery + Clock/Temp/Dock) ===
-                y += sec1_hdr;
-                let card_w = (c.w - gap_x * 5.0) / 6.0;
-                let bg_ids = [
-                    settings_id::BG_BLACK,
-                    settings_id::BG_MIDNIGHT,
-                    settings_id::BG_CARBON,
-                    settings_id::BG_CRIMSON,
-                    settings_id::BG_EMERALD,
-                    settings_id::BG_GALAXY,
-                ];
-                for (i, &id) in bg_ids.iter().enumerate() {
-                    items.push(SettingsHitItem {
-                        id,
-                        rect: Rect::new(c.x + i as f32 * (card_w + gap_x), y, card_w, wp_h * 1.12),
-                    });
-                }
-                y += wp_h * 1.12 + gap_y * 1.2;
-
-                for i in 0..6 {
-                    items.push(SettingsHitItem {
-                        id: settings_id::SWATCH_BASE + i as i32,
-                        rect: Rect::new(c.x + i as f32 * (card_w + gap_x), y, card_w, sw_h * 1.12),
-                    });
-                }
-                y += sw_h * 1.12 + gap_y * 1.4;
-
-                // Custom Gallery Image Wallpaper Picker (tall, easy-to-tap full-width card)
-                items.push(SettingsHitItem {
-                    id: settings_id::BG_GALLERY,
-                    rect: Rect::new(c.x, y, c.w, row_h * 1.42),
-                });
-                y += row_h * 1.42 + sec_gap + sec_hdr;
-
-                // Display Format & Home Dock
-                let half_w = (c.w - gap_x) * 0.5;
-                let disp_pairs = [
-                    (settings_id::TOGGLE_24H, settings_id::TOGGLE_CELSIUS),
-                    (settings_id::EDIT_HOME_GRID, settings_id::EDIT_PAGE3_GRID),
-                ];
-                for &(left_id, right_id) in &disp_pairs {
-                    items.push(SettingsHitItem {
-                        id: left_id,
-                        rect: Rect::new(c.x, y, half_w, row_h2 * 1.06),
-                    });
-                    items.push(SettingsHitItem {
-                        id: right_id,
-                        rect: Rect::new(c.x + half_w + gap_x, y, half_w, row_h2 * 1.06),
-                    });
-                    y += row_h2 * 1.06 + gap_y * 1.2;
-                }
-                items.push(SettingsHitItem {
-                    id: settings_id::RESET_GRIDS,
-                    rect: Rect::new(c.x, y, half_w, row_h2 * 1.04),
-                });
-                y += row_h2 * 1.04;
+                y -= gap_y_1;
             }
             2 => {
-                // === TAB 2: AUDIO (DSP Auto-Open, DSP Picker, Wavelet, 13-Band EQ, Over-Volume) ===
+                // === TAB 2: AUDIO (EQ ON/OFF, Auto-Open DSP, DSP Picker, Wavelet, 13-Band EQ, Conditional Detected DSP, Over-Volume) ===
                 y += sec1_hdr;
                 let half_w = (c.w - gap_x * 1.4) * 0.5;
-                let r_big = row_h * 1.16;
+                let r_big = if self.dsp_detected { row_h * 1.04 } else { row_h * 1.12 };
+                let g_y = if self.dsp_detected { gap_y * 1.05 } else { gap_y * 1.35 };
+                let s_gap = if self.dsp_detected { sec_gap * 0.72 } else { sec_gap };
+                let s_hdr = if self.dsp_detected { sec_hdr * 0.90 } else { sec_hdr };
 
                 items.push(SettingsHitItem {
-                    id: settings_id::TOGGLE_AUTO_DSP,
-                    rect: Rect::new(c.x, y, c.w, r_big),
+                    id: settings_id::TOGGLE_EQ_ENABLED,
+                    rect: Rect::new(c.x, y, half_w, r_big),
                 });
-                y += r_big + gap_y * 1.4;
+                items.push(SettingsHitItem {
+                    id: settings_id::TOGGLE_AUTO_DSP,
+                    rect: Rect::new(c.x + half_w + gap_x * 1.4, y, half_w, r_big),
+                });
+                y += r_big + g_y;
 
                 items.push(SettingsHitItem {
                     id: settings_id::PICK_DSP_APP,
@@ -1672,20 +1809,30 @@ impl LauncherEngine {
                     id: settings_id::LAUNCH_WAVELET_EQ,
                     rect: Rect::new(c.x + half_w + gap_x * 1.4, y, half_w, r_big),
                 });
-                y += r_big + gap_y * 1.4;
+                y += r_big + g_y;
 
                 items.push(SettingsHitItem {
                     id: settings_id::OPEN_PAGE2_EQ,
                     rect: Rect::new(c.x, y, c.w, r_big),
                 });
-                y += r_big + sec_gap + sec_hdr;
+                y += r_big + s_gap + s_hdr;
+
+                // Strictly conditional: ONLY show Detected Hardware / System DSP card when a real DSP is detected!
+                if self.dsp_detected {
+                    let dsp_h = r_big * 1.08;
+                    items.push(SettingsHitItem {
+                        id: settings_id::DETECTED_DSP_CARD,
+                        rect: Rect::new(c.x, y, c.w, dsp_h),
+                    });
+                    y += dsp_h + s_gap + s_hdr;
+                }
 
                 if self.local_device_telemetry {
                     items.push(SettingsHitItem {
                         id: settings_id::CYCLE_OVER_VOLUME,
-                        rect: Rect::new(c.x, y, c.w, r_big * 1.08),
+                        rect: Rect::new(c.x, y, c.w, r_big * 1.04),
                     });
-                    y += r_big * 1.08;
+                    y += r_big * 1.04;
                 } else {
                     items.push(SettingsHitItem {
                         id: settings_id::SYSTEM_SETTINGS,
@@ -1762,6 +1909,12 @@ impl LauncherEngine {
                     id: settings_id::RESET_GRIDS,
                     rect: Rect::new(c.x, y, half_w, r_big),
                 });
+                if !self.local_device_telemetry {
+                    items.push(SettingsHitItem {
+                        id: settings_id::TOGGLE_KEEP_BT_AUDIO_BG,
+                        rect: Rect::new(c.x + half_w + gap_x * 1.4, y, half_w, r_big),
+                    });
+                }
                 y += r_big;
             }
             5 => {
@@ -2027,40 +2180,54 @@ impl LauncherEngine {
         }
     }
 
+    fn disable_live_wp_if_active(&mut self) {
+        if self.config.live_wp_enabled {
+            self.config.live_wp_enabled = false;
+            self.live_wp_trim_fallback = false;
+            self.emit_live_wallpaper_state();
+        }
+    }
+
     fn handle_settings_item(&mut self, id: i32) {
         match id {
             settings_id::BG_BLACK => {
                 self.config.bg_mode = BgMode::PureBlack;
+                self.disable_live_wp_if_active();
                 self.save_config();
                 self.push_action(action_kind::REBUILD_BG, String::new());
                 self.show_toast("Background: Pure Black");
             }
             settings_id::BG_MIDNIGHT => {
                 self.config.bg_mode = BgMode::MidnightBlue;
+                self.disable_live_wp_if_active();
                 self.save_config();
                 self.push_action(action_kind::REBUILD_BG, String::new());
                 self.show_toast("Background: Midnight Blue");
             }
             settings_id::BG_CARBON => {
                 self.config.bg_mode = BgMode::CarbonFiber;
+                self.disable_live_wp_if_active();
                 self.save_config();
                 self.push_action(action_kind::REBUILD_BG, String::new());
                 self.show_toast("Background: Carbon Fiber");
             }
             settings_id::BG_CRIMSON => {
                 self.config.bg_mode = BgMode::CrimsonSport;
+                self.disable_live_wp_if_active();
                 self.save_config();
                 self.push_action(action_kind::REBUILD_BG, String::new());
                 self.show_toast("Background: Crimson Sport");
             }
             settings_id::BG_EMERALD => {
                 self.config.bg_mode = BgMode::EmeraldNight;
+                self.disable_live_wp_if_active();
                 self.save_config();
                 self.push_action(action_kind::REBUILD_BG, String::new());
                 self.show_toast("Background: Emerald");
             }
             settings_id::BG_GALAXY => {
                 self.config.bg_mode = BgMode::Galaxy;
+                self.disable_live_wp_if_active();
                 self.save_config();
                 self.push_action(action_kind::REBUILD_BG, String::new());
                 self.show_toast("Background: Galaxy");
@@ -2077,13 +2244,74 @@ impl LauncherEngine {
                 } else {
                     BgMode::SolidColor
                 };
+                self.disable_live_wp_if_active();
                 self.save_config();
                 self.push_action(action_kind::REBUILD_BG, String::new());
                 self.show_toast("Background color updated");
             }
+            settings_id::TOGGLE_LIVE_WP => {
+                self.live_wp_trim_fallback = false;
+                if !self.config.live_wp_enabled && !self.live_wp_has_video {
+                    // Video-only mode: open video picker directly if no video has been selected yet
+                    self.push_action(action_kind::PICK_LIVE_VIDEO, String::new());
+                    self.show_toast("Select a video for Live Wallpaper...");
+                } else {
+                    self.config.live_wp_enabled = !self.config.live_wp_enabled;
+                    self.config.live_wp_source = 1;
+                    self.save_config();
+                    self.emit_live_wallpaper_state();
+                    if self.config.live_wp_enabled {
+                        self.show_toast(format!(
+                            "Live Wallpaper: ON (Video · {} FPS)",
+                            self.effective_live_wp_fps()
+                        ));
+                    } else {
+                        self.show_toast("Live Wallpaper: OFF (Static Wallpaper)");
+                    }
+                }
+            }
+            settings_id::PICK_LIVE_WP_VIDEO => {
+                self.push_action(action_kind::PICK_LIVE_VIDEO, String::new());
+            }
+            settings_id::CYCLE_LIVE_WP_FPS => {
+                let next_fps = if self.effective_live_wp_fps() <= 30 { 60 } else { 30 };
+                self.config.live_wp_fps = next_fps;
+                self.save_config();
+                self.emit_live_wallpaper_state();
+                self.show_toast(format!("Live Wallpaper FPS: {} FPS", next_fps));
+            }
+            settings_id::CYCLE_LIVE_WP_RES => {
+                let next_res = (self.config.live_wp_res + 1) % 7;
+                self.config.live_wp_res = next_res;
+                self.save_config();
+                self.emit_live_wallpaper_state();
+                let desc = match next_res {
+                    0 => "Auto (Recommended)",
+                    1 => "Original (Source Quality)",
+                    2 => "360p (640x360 · Ultra-Light)",
+                    3 => "480p (854x480)",
+                    4 => "720p (1280x720)",
+                    5 => "1080p (1920x1080 Full HD)",
+                    _ => "4K (3840x2160 Ultra HD)",
+                };
+                self.show_toast(format!("Video Resolution: {}", desc));
+            }
             settings_id::TOGGLE_AUTO_DSP => {
                 self.config.auto_launch_dsp = !self.config.auto_launch_dsp;
                 self.save_config();
+            }
+            settings_id::TOGGLE_EQ_ENABLED => {
+                self.toggle_eq_enabled();
+            }
+            settings_id::DETECTED_DSP_CARD => {
+                self.overlay = Overlay::None;
+                if !self.dsp_detected_pkg.is_empty() {
+                    self.push_action(action_kind::LAUNCH_PACKAGE, self.dsp_detected_pkg.clone());
+                } else if !self.config.dsp_package.is_empty() {
+                    self.push_action(action_kind::LAUNCH_DSP, self.config.dsp_package.clone());
+                } else {
+                    self.push_action(action_kind::OPEN_SYSTEM_SETTINGS, String::new());
+                }
             }
             settings_id::PICK_DSP_APP => {
                 self.open_overlay(Overlay::AppPicker(PickerTarget::DspApp));
@@ -2091,6 +2319,32 @@ impl LauncherEngine {
             settings_id::TOGGLE_AUTO_MAP => {
                 self.config.auto_launch_map = !self.config.auto_launch_map;
                 self.save_config();
+            }
+            settings_id::TOGGLE_AUTO_OTA => {
+                self.config.auto_check_ota = !self.config.auto_check_ota;
+                self.save_config();
+                self.push_action(
+                    action_kind::SET_AUTO_OTA,
+                    if self.config.auto_check_ota { "1".to_string() } else { "0".to_string() },
+                );
+                self.show_toast(if self.config.auto_check_ota {
+                    "Auto Check Update: ON (Every 60s · Low Data)"
+                } else {
+                    "Auto Check Update: OFF"
+                });
+            }
+            settings_id::TOGGLE_KEEP_BT_AUDIO_BG => {
+                self.config.keep_bt_audio_bg = !self.config.keep_bt_audio_bg;
+                self.save_config();
+                self.push_action(
+                    action_kind::SET_KEEP_BT_AUDIO_BG,
+                    if self.config.keep_bt_audio_bg { "1".to_string() } else { "0".to_string() },
+                );
+                self.show_toast(if self.config.keep_bt_audio_bg {
+                    "BT Audio Background Keep-Alive: ON"
+                } else {
+                    "BT Audio Background Keep-Alive: OFF"
+                });
             }
             settings_id::PICK_MAP_APP => {
                 self.open_overlay(Overlay::AppPicker(PickerTarget::MapApp));
@@ -2212,13 +2466,21 @@ impl LauncherEngine {
                 self.config.bg_image_path.clear();
                 self.config.auto_launch_dsp = false;
                 self.config.auto_launch_map = false;
+                self.config.auto_check_ota = true;
+                self.config.keep_bt_audio_bg = true;
+                self.config.live_wp_enabled = false;
+                self.config.live_wp_source = 1;
+                self.config.live_wp_fps = 0;
+                self.config.live_wp_res = 0;
+                self.live_wp_trim_fallback = false;
                 self.config.use_24h = true;
                 self.config.use_celsius = true;
                 self.config.over_volume_max_pct = 0;
+                self.config.eq_enabled = false;
                 self.config.eq_preset = 0;
                 self.config.eq_bands = [0; EQ_BAND_COUNT];
-                self.config.bass_boost = 30;
-                self.config.virtualizer = 20;
+                self.config.bass_boost = 0;
+                self.config.virtualizer = 0;
                 self.config.home_slots = build_default_home_slots(&self.installed_apps);
                 self.config.page3_slots =
                     build_default_page3_slots(&self.installed_apps, &self.config.map_package);
@@ -2229,6 +2491,9 @@ impl LauncherEngine {
                 self.save_config();
                 self.push_action(action_kind::REBUILD_BG, String::new());
                 self.emit_apply_eq();
+                self.push_action(action_kind::SET_AUTO_OTA, "1".to_string());
+                self.push_action(action_kind::SET_KEEP_BT_AUDIO_BG, "1".to_string());
+                self.emit_live_wallpaper_state();
                 if self.local_device_telemetry {
                     self.push_action(action_kind::SET_OVER_VOLUME_MAX, eff.to_string());
                 }
@@ -2289,7 +2554,8 @@ impl LauncherEngine {
     }
 
     fn emit_apply_eq(&mut self) {
-        let mut arg = String::with_capacity(64);
+        let mut arg = String::with_capacity(72);
+        arg.push_str(if self.config.eq_enabled { "1," } else { "0," });
         for i in 0..EQ_BAND_COUNT {
             arg.push_str(&self.config.eq_bands[i].to_string());
             arg.push(',');
@@ -2298,6 +2564,78 @@ impl LauncherEngine {
         arg.push(',');
         arg.push_str(&self.config.virtualizer.to_string());
         self.push_action(action_kind::APPLY_EQ, arg);
+    }
+
+    pub fn effective_live_wp_fps(&self) -> i32 {
+        if self.config.live_wp_fps == 30 || self.config.live_wp_fps == 60 {
+            self.config.live_wp_fps
+        } else if self.live_wp_ram_low {
+            30
+        } else {
+            60
+        }
+    }
+
+    pub fn emit_live_wallpaper_state(&mut self) {
+        let active = self.config.live_wp_enabled && self.live_wp_has_video && !self.live_wp_trim_fallback;
+        let payload = format!(
+            "{}|1|{}|{}",
+            if active { 1 } else { 0 },
+            self.effective_live_wp_fps(),
+            self.config.live_wp_res.clamp(0, 6)
+        );
+        self.push_action(action_kind::SET_LIVE_WALLPAPER, payload);
+    }
+
+    pub fn update_live_wallpaper_hardware(
+        &mut self,
+        is_low_ram: bool,
+        ram_label: String,
+        has_video: bool,
+        trim_fallback: bool,
+    ) {
+        self.live_wp_ram_low = is_low_ram;
+        if !ram_label.trim().is_empty() {
+            self.live_wp_ram_label = ram_label.trim().to_string();
+        }
+        self.live_wp_has_video = has_video;
+        self.live_wp_trim_fallback = trim_fallback;
+        if self.config.live_wp_enabled && !has_video {
+            self.config.live_wp_enabled = false;
+        }
+        if trim_fallback && self.config.live_wp_enabled {
+            self.show_toast("Low RAM: Live Wallpaper paused (Static fallback)");
+        }
+    }
+
+    pub fn on_live_video_ready(&mut self, activate_now: bool) {
+        self.live_wp_has_video = true;
+        self.live_wp_trim_fallback = false;
+        if activate_now {
+            self.config.live_wp_source = 1;
+            self.config.live_wp_enabled = true;
+            self.save_config();
+            self.emit_live_wallpaper_state();
+            self.show_toast(format!(
+                "Video Wallpaper ready ({})",
+                if self.live_wp_ram_low { "360p Low-RAM" } else { "720p Standard" }
+            ));
+        }
+    }
+
+    pub fn update_detected_dsp(&mut self, detected: bool, name: String, detail: String, pkg: String) {
+        let clean_name = name.trim().to_string();
+        self.dsp_detected = detected && !clean_name.is_empty();
+        if self.dsp_detected {
+            self.dsp_name = clean_name;
+            self.dsp_detail = detail.trim().to_string();
+            self.dsp_detected_pkg = pkg.trim().to_string();
+        } else {
+            self.dsp_name.clear();
+            self.dsp_detail.clear();
+            self.dsp_detected_pkg.clear();
+        }
+        self.update_overlay_max_scroll();
     }
 
     pub fn set_device_telemetry_mode(&mut self, local_device: bool) {

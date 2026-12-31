@@ -2,6 +2,11 @@ package com.rustcar.launcher;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.ActivityManager;
+import android.app.ActivityOptions;
+import android.app.PendingIntent;
+import android.app.usage.UsageStats;
+import android.app.usage.UsageStatsManager;
 import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
@@ -17,6 +22,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.LauncherActivityInfo;
@@ -34,14 +40,18 @@ import android.location.Geocoder;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
+import android.media.AudioPlaybackConfiguration;
+import android.media.MediaDescription;
 import android.media.MediaMetadata;
 import android.media.audiofx.AudioEffect;
 import android.media.audiofx.BassBoost;
 import android.media.audiofx.Equalizer;
 import android.media.audiofx.Virtualizer;
 import android.media.session.MediaController;
+import android.media.session.MediaSession;
 import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.net.ConnectivityManager;
@@ -56,6 +66,7 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
@@ -69,7 +80,9 @@ import android.view.KeyEvent;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -85,6 +98,7 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -106,11 +120,33 @@ public final class SystemBridge {
         public final String packageName;
         public final String label;
         public final boolean isSystem;
+        public final ComponentName launchComponent;
 
         public AppEntry(String packageName, String label, boolean isSystem) {
+            this(packageName, label, isSystem, null);
+        }
+
+        public AppEntry(String packageName, String label, boolean isSystem, ComponentName launchComponent) {
             this.packageName = packageName;
             this.label = label;
             this.isSystem = isSystem;
+            this.launchComponent = launchComponent;
+        }
+    }
+
+    public static final class RecentAppItem {
+        public final String packageName;
+        public final String label;
+        public final long lastUsedMs;
+        public final boolean isPlaying;
+        public final boolean isRunning;
+
+        public RecentAppItem(String packageName, String label, long lastUsedMs, boolean isPlaying, boolean isRunning) {
+            this.packageName = packageName;
+            this.label = label;
+            this.lastUsedMs = lastUsedMs;
+            this.isPlaying = isPlaying;
+            this.isRunning = isRunning;
         }
     }
 
@@ -118,6 +154,8 @@ public final class SystemBridge {
         void onSystemStateUpdated();
         void onAlbumArtUpdated(Bitmap art);
         void onAppsLoaded();
+        void onPowerStateChanged(boolean powerOn);
+        void onOpenBuiltInRecentsRequested();
     }
 
     private final Context appCtx;
@@ -126,16 +164,49 @@ public final class SystemBridge {
     private final ExecutorService iconExec = Executors.newFixedThreadPool(2);
     private final UpdateListener listener;
 
+    private static final String PREFS_RECENT_APPS = "driveos_recent_apps";
+    private static final String KEY_RECENT_APPS_LIST = "mru_entries";
+    private static final int MAX_RECENT_APPS = 16;
+    private final LinkedHashMap<String, Long> recentAppsMru = new LinkedHashMap<>();
+    private volatile boolean activityWindowFocused = true;
+    private volatile boolean nativeRecentsConfirmedUnavailable = false;
+    private volatile int recentsAttemptSeq = 0;
+    private volatile boolean btKeepAliveServiceBound = false;
+    private volatile boolean localNonBtPlayingFlag = false;
+    private volatile boolean phoneLinkFgFlag = false;
+
+    private final ServiceConnection btKeepAliveServiceConn = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder service) {}
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            btKeepAliveServiceBound = false;
+        }
+    };
+
     private final AudioManager audioManager;
     private final CarStereoBridge carStereoBridge;
+    private final CallAudioRecoveryManager callAudioRecovery;
     private final LocalDeviceTelemetry localTelemetry;
     private final OverVolumeController overVolume;
     private final GitHubOtaUpdater otaUpdater;
+    // Ultra-low-resource 60s zero-body HEAD probe (~350 bytes/min = ~21 KB/hr; 0% CPU when paused/sleep/update found)
+    private static final long OTA_POLL_INTERVAL_MS = 60_000L;
+    private volatile boolean autoCheckOtaEnabled = true;
     private final Runnable otaAutoCheckRunnable = new Runnable() {
         @Override
         public void run() {
-            if (isResumed && !displayBlackout && isDeviceScreenInteractive()) {
-                otaUpdater.checkQuietlyIfDue();
+            if (!autoCheckOtaEnabled || !isResumed || displayBlackout || !isDeviceScreenInteractive()) {
+                return;
+            }
+            if (otaUpdater.isUpdateAlreadyDetected()) {
+                return;
+            }
+            otaUpdater.checkQuietlyIfDue();
+            mainHandler.removeCallbacks(this);
+            if (autoCheckOtaEnabled && !otaUpdater.isUpdateAlreadyDetected()) {
+                mainHandler.postDelayed(this, OTA_POLL_INTERVAL_MS);
             }
         }
     };
@@ -192,17 +263,51 @@ public final class SystemBridge {
     private Equalizer equalizer;
     private BassBoost bassBoost;
     private Virtualizer virtualizer;
+    private volatile boolean eqEnabled = false;
+    private volatile boolean eqSuspendedForCall = false;
+    private volatile String lastAppliedEqCsv = "";
+    private volatile String lastMediaSourcePkg = "";
 
-    // Universal MediaSession observer (tracks ALL active app sessions simultaneously!)
+    private static final long CAR_BT_KEEPALIVE_MS = 15_000L;
+    private final Runnable carBtKeepaliveRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!EditionConfig.IS_CAR_STEREO || !isResumed || displayBlackout) return;
+            carStereoBridge.refreshNwdStateAsync();
+            refreshBluetoothAsync();
+            mainHandler.removeCallbacks(this);
+            mainHandler.postDelayed(this, CAR_BT_KEEPALIVE_MS);
+        }
+    };
+
+    // Universal MediaSession + Background Audio/Video observer (tracks ALL active app sessions,
+    // custom video/audio notifications, legacy broadcasts, and API 26+ AudioPlaybackCallback streams!)
+    private static final int MEDIA_SRC_NONE = 0;
+    private static final int MEDIA_SRC_SESSION = 1;
+    private static final int MEDIA_SRC_NOTIFICATION = 2;
+    private static final int MEDIA_SRC_BT_AUDIO = 3;
+    private static final int MEDIA_SRC_BROADCAST = 4;
+    private static final int MEDIA_SRC_RAW_AUDIO = 5;
+    private static final long MAX_VALID_MEDIA_DURATION_MS = 24L * 3600L * 1000L; // 24h cap (filters live TIME_UNSET)
+
     private MediaSessionManager mediaSessionManager;
     private boolean sessionsListenerRegistered = false;
     private boolean mediaBroadcastRegistered = false;
     private boolean isResumed = false;
     private MediaController activeMediaController;
+    private CarNotificationListener.MediaNotificationInfo activeMediaNotification;
+    private volatile int displayedMediaSource = MEDIA_SRC_NONE;
+    private volatile boolean displayedMediaPlaying = false;
+    private volatile String displayedMediaPackage = "";
+    private volatile boolean api26MediaAudioActive = false;
+    private volatile Object api26MediaPlaybackCallback;
+    private volatile long lastLocalMediaActiveMs = 0L;
+    private volatile long lastBtAudioActiveMs = 0L;
     private final List<MediaController> trackedControllers = new ArrayList<>();
     private final HashMap<MediaController, MediaController.Callback> controllerCallbacks = new HashMap<>();
+    private final HashMap<MediaSession.Token, Long> sessionLastActiveMs = new HashMap<>();
 
-    // Bounded cover-art LRU cache (8 recent songs max, ~3MB ceiling, zero flicker)
+    // Bounded cover-art / video-thumbnail LRU cache (8 recent items max, ~3MB ceiling, zero flicker)
     private final LruCache<String, Bitmap> albumArtCache = new LruCache<String, Bitmap>(8) {
         @Override
         protected int sizeOf(String key, Bitmap value) {
@@ -210,9 +315,37 @@ public final class SystemBridge {
         }
     };
     private volatile String currentArtKey = "";
+    private volatile boolean currentArtIsReal = false;
     private volatile long currentArtRequestId = 0L;
+    private volatile String currentArtRetryKey = "";
+    private volatile int currentArtRetryCount = 0;
 
-    // Fallback metadata from legacy/OEM music broadcasts (works even before Notification Access)
+    // Track-change & seek-grace state so streaming progress bar NEVER drifts or sticks at track end!
+    private volatile String currentMediaTrackKey = "";
+    private volatile long currentTrackStartElapsedMs = 0L;
+    private volatile String lastSeekTrackKey = "";
+    private volatile long lastSeekTargetMs = -1L;
+    private volatile long lastSeekElapsedMs = 0L;
+    private static final long SEEK_GRACE_WINDOW_MS = 2_200L;
+    private static final long MEDIA_TICK_INTERVAL_MS = 500L;
+
+    private final Runnable mediaRefreshDebouncedRunnable = new Runnable() {
+        @Override
+        public void run() {
+            refreshMediaController();
+        }
+    };
+
+    private final Runnable artRetryRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isResumed || displayBlackout || currentArtIsReal) return;
+            if (displayedMediaSource == MEDIA_SRC_NONE) return;
+            pushCurrentMediaState();
+        }
+    };
+
+    // Fallback metadata from legacy/OEM music & video broadcasts (works even before Notification Access)
     private String bcTitle = "";
     private String bcArtist = "";
     private String bcAlbum = "";
@@ -226,7 +359,7 @@ public final class SystemBridge {
             new MediaSessionManager.OnActiveSessionsChangedListener() {
                 @Override
                 public void onActiveSessionsChanged(List<MediaController> controllers) {
-                    applyActiveSessions(controllers);
+                    applyActiveSessions(mergeNotificationMediaSessions(controllers));
                 }
             };
 
@@ -234,64 +367,157 @@ public final class SystemBridge {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent == null || intent.getAction() == null) return;
-            String track = safeStr(intent.getStringExtra("track"));
-            if (track.isEmpty()) track = safeStr(intent.getStringExtra("title"));
-            String artist = safeStr(intent.getStringExtra("artist"));
-            String album = safeStr(intent.getStringExtra("album"));
+            String act = intent.getAction();
+            String track = firstNonEmpty(
+                    safeStr(intent.getStringExtra("track")),
+                    safeStr(intent.getStringExtra("title")),
+                    safeStr(intent.getStringExtra("TRACK_NAME")));
+            String artist = firstNonEmpty(
+                    safeStr(intent.getStringExtra("artist")),
+                    safeStr(intent.getStringExtra("ARTIST_NAME")));
+            String album = firstNonEmpty(
+                    safeStr(intent.getStringExtra("album")),
+                    safeStr(intent.getStringExtra("ALBUM_NAME")));
+            boolean bcTrackChanged = !track.isEmpty() && !track.equals(bcTitle);
             if (!track.isEmpty()) bcTitle = track;
             if (!artist.isEmpty()) bcArtist = artist;
+            else if (bcTrackChanged) bcArtist = "";
             if (!album.isEmpty()) bcAlbum = album;
+            else if (bcTrackChanged) bcAlbum = "";
             if (intent.hasExtra("playing")) {
                 bcPlaying = intent.getBooleanExtra("playing", bcPlaying);
-            } else if (intent.getAction().endsWith("playbackcomplete")) {
+            } else if (intent.hasExtra("isplaying")) {
+                bcPlaying = intent.getBooleanExtra("isplaying", bcPlaying);
+            } else if (act.endsWith("playbackcomplete") || act.endsWith("ACTION_PAUSED")) {
                 bcPlaying = false;
+            } else if (act.endsWith("ACTION_TRACK_STARTED")) {
+                bcPlaying = true;
             }
             long dur = intent.getLongExtra("duration", 0L);
             if (dur <= 0L) dur = intent.getIntExtra("duration", 0);
-            if (dur > 0L) bcDurationMs = dur;
+            if (dur > 0L && dur <= MAX_VALID_MEDIA_DURATION_MS) bcDurationMs = dur;
+            else if (bcTrackChanged) bcDurationMs = 0L;
             long pos = intent.getLongExtra("position", -1L);
+            if (pos < 0L) pos = intent.getIntExtra("position", -1);
             if (pos >= 0L) {
                 bcPositionMs = pos;
                 bcUpdateElapsedMs = SystemClock.elapsedRealtime();
+            } else if (bcTrackChanged) {
+                bcPositionMs = 0L;
+                bcUpdateElapsedMs = SystemClock.elapsedRealtime();
             }
-            if (intent.getAction().startsWith("com.spotify.")) {
+            String extraPkg = firstNonEmpty(
+                    safeStr(intent.getStringExtra("package")),
+                    safeStr(intent.getStringExtra("packageName")),
+                    safeStr(intent.getStringExtra("app-package")));
+            if (!extraPkg.isEmpty()) {
+                bcPackage = extraPkg;
+            } else if (act.startsWith("com.spotify.")) {
                 bcPackage = "com.spotify.music";
+            } else if (act.startsWith("com.maxmpz.audioplayer.")) {
+                bcPackage = "com.maxmpz.audioplayer";
+            } else if (act.startsWith("org.videolan.vlc.")) {
+                bcPackage = "org.videolan.vlc";
+            } else if (act.startsWith("com.apple.android.music.")) {
+                bcPackage = "com.apple.android.music";
+            } else if (act.startsWith("com.soundcloud.android.")) {
+                bcPackage = "com.soundcloud.android";
+            } else if (act.startsWith("com.sec.android.app.music.")) {
+                bcPackage = "com.sec.android.app.music";
+            } else if (act.startsWith("com.miui.player.")) {
+                bcPackage = "com.miui.player";
+            } else if (act.startsWith("com.amazon.mp3.")) {
+                bcPackage = "com.amazon.mp3";
             }
-            if (activeMediaController == null) {
+            if (bcPlaying) {
+                lastLocalMediaActiveMs = SystemClock.elapsedRealtime();
+            }
+            if (activeMediaController == null
+                    || (bcPlaying && !isStatePlaying(activeMediaController.getPlaybackState()))) {
                 pushCurrentMediaState();
             }
         }
     };
 
-    // Lightweight 1-second progress ticker active ONLY while a track is playing on foreground screen
+    // Lightweight 500ms progress ticker active ONLY while a track is playing on foreground screen
     private final Runnable mediaProgressTicker = new Runnable() {
         @Override
         public void run() {
-            if (!isResumed) return;
+            if (!isResumed || displayBlackout) return;
             if (pushProgressOnlyIfPlaying()) {
-                mainHandler.postDelayed(this, 1000L);
+                mainHandler.postDelayed(this, MEDIA_TICK_INTERVAL_MS);
             }
         }
     };
 
-    // GPS & Automotive Power-Aware Weather Sync
-    // Syncs on startup / ACC ON / Screen ON + every 50 minutes (within 45-60 min target),
+    // Lightweight foreground realtime telemetry ticker (Battery % + Signal live sync; 0% CPU when paused/off)
+    private static final long LIVE_TELEMETRY_TICK_STD_MS = 5_000L;
+    private static final long LIVE_TELEMETRY_TICK_CAR_MS = 8_000L;
+    private final Runnable liveTelemetryTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (!isResumed || displayBlackout || !isDeviceScreenInteractive()) return;
+            if (!EditionConfig.IS_CAR_STEREO) {
+                if (localTelemetry != null) {
+                    bgExec.execute(() -> {
+                        if (localTelemetry.refreshNow()) {
+                            refreshBluetoothAsync();
+                        }
+                    });
+                }
+            } else {
+                refreshBluetoothAsync();
+            }
+            mainHandler.postDelayed(this, EditionConfig.IS_CAR_STEREO
+                    ? LIVE_TELEMETRY_TICK_CAR_MS : LIVE_TELEMETRY_TICK_STD_MS);
+        }
+    };
+
+    // Realtime GPS & Automotive Power-Aware Weather Sync
+    // Updates every 5 minutes OR whenever vehicle moves >= 2 km while screen is ON,
     // and STOPS immediately on ACC OFF / Screen OFF / Shutdown / Display Blackout.
-    private static final long WEATHER_SYNC_INTERVAL_MS = 50L * 60L * 1000L;
-    private static final long WEATHER_WAKE_DEBOUNCE_MS = 60L * 1000L;
-    private static final long WEATHER_RETRY_COOLDOWN_MS = 60L * 1000L;
+    private static final long WEATHER_SYNC_INTERVAL_MS = 5L * 60L * 1000L;
+    private static final long WEATHER_WAKE_DEBOUNCE_MS = 15L * 1000L;
+    private static final long WEATHER_RETRY_COOLDOWN_MS = 15L * 1000L;
+    private static final long WEATHER_DISTANCE_MIN_GAP_MS = 45L * 1000L;
+    private static final float WEATHER_DISTANCE_TRIGGER_M = 2_000f;
+    private static final long GPS_ZERO_WATCHDOG_MS = 3_000L;
     private LocationManager locationManager;
     private double lastLat = 13.7563; // Default Bangkok fallback if GPS + IP-Geo both unavailable
     private double lastLon = 100.5018;
+    private volatile double lastWeatherLat = Double.NaN;
+    private volatile double lastWeatherLon = Double.NaN;
+    private final float[] weatherDistBuf = new float[1];
+    private final float[] gpsMoveDistBuf = new float[1];
     private volatile boolean hasGpsCoords = false;
     private volatile boolean hasIpGeoCoords = false;
     private volatile String ipGeoCity = "";
+    private volatile long lastGpsFixElapsedMs = 0L;
+    private volatile double prevGpsSpeedLat = Double.NaN;
+    private volatile double prevGpsSpeedLon = Double.NaN;
+    private volatile long prevGpsSpeedFixMs = 0L;
+    private volatile float smoothedGpsSpeedKmh = 0f;
+    private volatile float lastGpsBearing = 0f;
+    private volatile int gpsLowDisplacementStreak = 0;
     private volatile boolean weatherSyncedOnce = false;
     private volatile boolean weatherOfflineToastShown = false;
     private volatile boolean weatherFetchedWithRealGps = false;
     private volatile boolean weatherSyncAllowed = true;
     private volatile boolean displayBlackout = false;
     private volatile boolean powerReceiverRegistered = false;
+
+    private final Runnable gpsSpeedZeroWatchdogRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (smoothedGpsSpeedKmh > 0f) {
+                smoothedGpsSpeedKmh = 0f;
+                gpsLowDisplacementStreak = 0;
+                String coords = String.format(Locale.US, "%.4f, %.4f", lastLat, lastLon);
+                NativeBridge.nativeUpdateGps(0f, lastGpsBearing, hasGpsCoords, coords);
+                listener.onSystemStateUpdated();
+            }
+        }
+    };
     private static final long ACC_WAKE_GUARD_WINDOW_MS = 16_000L;
     private static final long ACC_WAKE_GUARD_TICK_MS = 700L;
     private static final int ACC_WAKE_MAX_ATTEMPTS = 12;
@@ -341,6 +567,28 @@ public final class SystemBridge {
             if (intent == null || intent.getAction() == null) return;
             String act = intent.getAction();
             String low = act.toLowerCase(Locale.US);
+
+            if (CarBootWakeReceiver.ACTION_JANCAR_ACC.equals(act)) {
+                boolean accOn = intent.getBooleanExtra("acc", true);
+                if (!accOn) {
+                    wasAccOrScreenOff = true;
+                    onPowerOrScreenOff();
+                } else {
+                    boolean fromOff = wasAccOrScreenOff || checkDeepSleepWakeDelta();
+                    wasAccOrScreenOff = false;
+                    onPowerOrScreenOn();
+                    if (fromOff) {
+                        armAccWakeHomeGuard();
+                    }
+                }
+                return;
+            }
+            if (CarBootWakeReceiver.ACTION_JANCAR_WAKE.equals(act)) {
+                wasAccOrScreenOff = false;
+                onPowerOrScreenOn();
+                armAccWakeHomeGuard();
+                return;
+            }
 
             if (CarBootWakeReceiver.ACTION_NWD_MCU_STATE.equals(act)) {
                 int st = CarBootWakeReceiver.readNwdMcuState(intent);
@@ -426,33 +674,161 @@ public final class SystemBridge {
         }
     };
 
-    private final LocationListener locationListener = new LocationListener() {
+    /**
+     * Authoritative GPS hardware speedometer listener (minDistance = 0f so stopped vehicles ALWAYS
+     * receive zero-speed fixes!). Filters Doppler drift, checks speed accuracy & physical movement
+     * at low speeds (< 7.5 km/h), and snaps cleanly to 0 km/h with a 3s silence watchdog.
+     */
+    private final LocationListener gpsLocationListener = new LocationListener() {
         @Override
         public void onLocationChanged(Location loc) {
             if (loc == null) return;
+            long nowMono = SystemClock.elapsedRealtime();
+
+            // Reject stale cached fixes (> 5s old) from corrupting live speed
+            long fixAgeMs = 0L;
+            try {
+                long fixNs = loc.getElapsedRealtimeNanos();
+                if (fixNs > 0L) {
+                    fixAgeMs = Math.max(0L, (SystemClock.elapsedRealtimeNanos() - fixNs) / 1_000_000L);
+                }
+            } catch (Throwable ignored) {}
+
+            double lat = loc.getLatitude();
+            double lon = loc.getLongitude();
+            lastLat = lat;
+            lastLon = lon;
+            hasGpsCoords = true;
+            lastGpsFixElapsedMs = nowMono;
+
+            float accuracy = loc.hasAccuracy() ? loc.getAccuracy() : 15f;
+            float bearing = loc.hasBearing() ? loc.getBearing() : lastGpsBearing;
+            if (loc.hasBearing()) lastGpsBearing = bearing;
+
+            if (fixAgeMs <= 5_000L && accuracy <= 50f) {
+                float rawKmh = loc.hasSpeed() ? (loc.getSpeed() * 3.6f) : -1f;
+
+                // Measure real physical displacement speed since last fresh GPS fix
+                float dispKmh = -1f;
+                long dtMs = nowMono - prevGpsSpeedFixMs;
+                if (!Double.isNaN(prevGpsSpeedLat) && dtMs >= 400L && dtMs <= 5_000L) {
+                    Location.distanceBetween(prevGpsSpeedLat, prevGpsSpeedLon, lat, lon, gpsMoveDistBuf);
+                    float distM = Math.max(0f, gpsMoveDistBuf[0]);
+                    dispKmh = (distM / (dtMs / 1000f)) * 3.6f;
+                    if (rawKmh < 0f) {
+                        rawKmh = (distM > Math.max(accuracy * 0.75f, 3.5f)) ? dispKmh : 0f;
+                    }
+                } else if (rawKmh < 0f) {
+                    rawKmh = 0f;
+                }
+                prevGpsSpeedLat = lat;
+                prevGpsSpeedLon = lon;
+                prevGpsSpeedFixMs = nowMono;
+
+                // 1. Stationary Doppler jitter clamp (< 2.5 km/h always 0)
+                if (rawKmh < 2.5f) {
+                    rawKmh = 0f;
+                }
+
+                // 2. API 26+ speed-accuracy error-bar check: if speed < 85% of GPS speed error while < 7 km/h -> parked!
+                if (rawKmh > 0f && rawKmh < 7.0f && Build.VERSION.SDK_INT >= 26) {
+                    try {
+                        if (loc.hasSpeedAccuracy()) {
+                            float accMps = loc.getSpeedAccuracyMetersPerSecond();
+                            if (accMps > 0f && loc.getSpeed() < accMps * 0.85f) {
+                                rawKmh = 0f;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                // 3. Low-speed displacement cross-check: kills persistent 3-5 km/h parked multipath creep!
+                if (rawKmh > 0f && rawKmh < 7.5f && dispKmh >= 0f && dispKmh < 2.0f) {
+                    gpsLowDisplacementStreak++;
+                    if (gpsLowDisplacementStreak >= 2 || rawKmh < 4.0f) {
+                        rawKmh = 0f;
+                    }
+                } else if (rawKmh >= 7.5f || (dispKmh >= 3.0f)) {
+                    gpsLowDisplacementStreak = 0;
+                }
+
+                // 4. Reject impossible GPS glitch spikes
+                boolean impossibleSpike = (rawKmh > 260f)
+                        || (accuracy > 25f && smoothedGpsSpeedKmh < 5f && rawKmh > 60f);
+                if (!impossibleSpike) {
+                    if (rawKmh <= 0f) {
+                        // Instant drop to 0 km/h when stopped (zero EMA tail sticking at 5!)
+                        smoothedGpsSpeedKmh = 0f;
+                        gpsLowDisplacementStreak = 0;
+                    } else if (smoothedGpsSpeedKmh <= 0.5f || Math.abs(rawKmh - smoothedGpsSpeedKmh) > 15f) {
+                        smoothedGpsSpeedKmh = rawKmh;
+                    } else {
+                        smoothedGpsSpeedKmh = smoothedGpsSpeedKmh * 0.35f + rawKmh * 0.65f;
+                        if (smoothedGpsSpeedKmh < 2.0f) smoothedGpsSpeedKmh = 0f;
+                    }
+                }
+
+                mainHandler.removeCallbacks(gpsSpeedZeroWatchdogRunnable);
+                if (smoothedGpsSpeedKmh > 0f) {
+                    mainHandler.postDelayed(gpsSpeedZeroWatchdogRunnable, GPS_ZERO_WATCHDOG_MS);
+                }
+            }
+
+            String coords = String.format(Locale.US, "%.4f, %.4f", lastLat, lastLon);
+            NativeBridge.nativeUpdateGps(smoothedGpsSpeedKmh, lastGpsBearing, true, coords);
+            listener.onSystemStateUpdated();
+            maybeRefreshRealtimeWeatherFromLocation();
+        }
+
+        @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
+        @Override public void onProviderEnabled(String provider) {}
+        @Override public void onProviderDisabled(String provider) {
+            smoothedGpsSpeedKmh = 0f;
+            mainHandler.removeCallbacks(gpsSpeedZeroWatchdogRunnable);
+            String coords = String.format(Locale.US, "%.4f, %.4f", lastLat, lastLon);
+            NativeBridge.nativeUpdateGps(0f, lastGpsBearing, false, coords);
+            listener.onSystemStateUpdated();
+        }
+    };
+
+    /**
+     * Coarse Network/Passive location listener used ONLY for weather/city positioning when
+     * hardware GPS has no recent fix — NEVER contaminates live speedometer speed!
+     */
+    private final LocationListener networkLocationListener = new LocationListener() {
+        @Override
+        public void onLocationChanged(Location loc) {
+            if (loc == null) return;
+            long nowMono = SystemClock.elapsedRealtime();
+            if (hasGpsCoords && (nowMono - lastGpsFixElapsedMs) < 20_000L) {
+                return; // Hardware GPS is live and far more accurate
+            }
             lastLat = loc.getLatitude();
             lastLon = loc.getLongitude();
             hasGpsCoords = true;
-            float speedKmh = loc.hasSpeed() ? (loc.getSpeed() * 3.6f) : 0f;
-            if (speedKmh < 1.2f) speedKmh = 0f; // Filter GPS drift when parked
-            float bearing = loc.hasBearing() ? loc.getBearing() : 0f;
-            String coords = String.format(Locale.US, "%.4f, %.4f", lastLat, lastLon);
-            NativeBridge.nativeUpdateGps(speedKmh, bearing, true, coords);
-            listener.onSystemStateUpdated();
-            if (weatherSyncAllowed && !displayBlackout && isDeviceScreenInteractive()) {
-                long elapsed = System.currentTimeMillis() - lastWeatherFetchMs;
-                if (!weatherFetchedWithRealGps || elapsed >= WEATHER_SYNC_INTERVAL_MS) {
-                    boolean upgradeGpsOnce = weatherSyncedOnce && !weatherFetchedWithRealGps;
-                    refreshWeatherAsync(upgradeGpsOnce, false);
-                    scheduleNextWeatherSync();
-                }
-            }
+            maybeRefreshRealtimeWeatherFromLocation();
         }
 
         @Override public void onStatusChanged(String provider, int status, Bundle extras) {}
         @Override public void onProviderEnabled(String provider) {}
         @Override public void onProviderDisabled(String provider) {}
     };
+
+    private void maybeRefreshRealtimeWeatherFromLocation() {
+        if (!weatherSyncAllowed || displayBlackout || !isDeviceScreenInteractive()) return;
+        long elapsed = System.currentTimeMillis() - lastWeatherFetchMs;
+        boolean movedFar = false;
+        if (!Double.isNaN(lastWeatherLat) && !Double.isNaN(lastWeatherLon)) {
+            Location.distanceBetween(lastWeatherLat, lastWeatherLon, lastLat, lastLon, weatherDistBuf);
+            movedFar = (weatherDistBuf[0] >= WEATHER_DISTANCE_TRIGGER_M)
+                    && (elapsed >= WEATHER_DISTANCE_MIN_GAP_MS);
+        }
+        if (!weatherFetchedWithRealGps || elapsed >= WEATHER_SYNC_INTERVAL_MS || movedFar) {
+            boolean forceUpgrade = (weatherSyncedOnce && !weatherFetchedWithRealGps) || movedFar;
+            refreshWeatherAsync(forceUpgrade, false);
+            scheduleNextWeatherSync();
+        }
+    }
 
     // Real Bluetooth Connected Device Telemetry (Battery % + HFP Cellular / BLE RSSI Signal)
     private static final String ACTION_BT_BATTERY_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED";
@@ -466,8 +842,31 @@ public final class SystemBridge {
     private static final UUID UUID_BATTERY_LEVEL_CHAR = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb");
 
     private final ConcurrentHashMap<String, Integer> btBatteryByAddr = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> btBatteryExactByAddr = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> btBatteryUpdatedMsByAddr = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> btHfpSignalByAddr = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> btRssiSignalByAddr = new ConcurrentHashMap<>();
+
+    private void recordBtBattery(String addr, int pct, boolean exact1Pct) {
+        if (addr == null || addr.isEmpty() || pct < 0 || pct > 100) return;
+        long now = SystemClock.elapsedRealtime();
+        Boolean prevExact = btBatteryExactByAddr.get(addr);
+        Long prevMs = btBatteryUpdatedMsByAddr.get(addr);
+        // Never overwrite a fresh (< 90s) exact 1% battery reading with a coarse 20%-step HFP reading!
+        if (!exact1Pct && Boolean.TRUE.equals(prevExact) && prevMs != null && (now - prevMs) < 90_000L) {
+            return;
+        }
+        btBatteryByAddr.put(addr, pct);
+        btBatteryExactByAddr.put(addr, exact1Pct);
+        btBatteryUpdatedMsByAddr.put(addr, now);
+    }
+
+    private void clearBtBatteryForAddr(String addr) {
+        if (addr == null || addr.isEmpty()) return;
+        btBatteryByAddr.remove(addr);
+        btBatteryExactByAddr.remove(addr);
+        btBatteryUpdatedMsByAddr.remove(addr);
+    }
     private static final long BT_CONNECTED_BANNER_MS = 1500L;
     private volatile boolean btTelemetryReceiverRegistered = false;
     private volatile boolean lastBtConnected = false;
@@ -522,15 +921,17 @@ public final class SystemBridge {
             if (ACTION_BT_BATTERY_CHANGED.equals(act)) {
                 int lvl = intent.getIntExtra(EXTRA_BT_BATTERY_LEVEL, -1);
                 if (!addr.isEmpty()) {
-                    if (lvl >= 0 && lvl <= 100) btBatteryByAddr.put(addr, lvl);
-                    else btBatteryByAddr.remove(addr);
+                    if (lvl >= 0 && lvl <= 100) recordBtBattery(addr, lvl, true);
+                    else clearBtBatteryForAddr(addr);
                 }
                 refreshBluetoothAsync();
             } else if (BluetoothHeadset.ACTION_VENDOR_SPECIFIC_HEADSET_EVENT.equals(act)) {
                 boolean updated = false;
                 int parsedBat = parseVendorHeadsetBattery(intent);
                 if (parsedBat >= 0 && !addr.isEmpty()) {
-                    btBatteryByAddr.put(addr, parsedBat);
+                    String cmd = safeStr(intent.getStringExtra(BluetoothHeadset.EXTRA_VENDOR_SPECIFIC_HEADSET_EVENT_CMD));
+                    boolean exact = "+BIEV".equalsIgnoreCase(cmd);
+                    recordBtBattery(addr, parsedBat, exact);
                     updated = true;
                 }
                 int parsedSig = parseVendorHeadsetSignal(intent);
@@ -546,10 +947,10 @@ public final class SystemBridge {
                 if (intent.hasExtra(EXTRA_HFP_CLIENT_BATTERY)) {
                     int bLvl = intent.getIntExtra(EXTRA_HFP_CLIENT_BATTERY, -1);
                     if (bLvl >= 0 && bLvl <= 5 && !addr.isEmpty()) {
-                        btBatteryByAddr.put(addr, bLvl * 20);
+                        recordBtBattery(addr, bLvl * 20, false);
                         updated = true;
                     } else if (bLvl > 5 && bLvl <= 100 && !addr.isEmpty()) {
-                        btBatteryByAddr.put(addr, bLvl);
+                        recordBtBattery(addr, bLvl, true);
                         updated = true;
                     }
                 }
@@ -599,7 +1000,7 @@ public final class SystemBridge {
                     lastStandardBtName = "";
                 }
                 if (!addr.isEmpty()) {
-                    btBatteryByAddr.remove(addr);
+                    clearBtBatteryForAddr(addr);
                     btHfpSignalByAddr.remove(addr);
                     btRssiSignalByAddr.remove(addr);
                     if (addr.equals(lastGattProbeAddr)) {
@@ -626,14 +1027,21 @@ public final class SystemBridge {
                 } else if (profState == BluetoothProfile.STATE_CONNECTED && dev != null) {
                     rememberStandardBtDevice(dev);
                 } else if (profState == BluetoothProfile.STATE_DISCONNECTED) {
-                    if (dev == null || isSameBtDevice(lastStandardBtDevice, dev)) {
-                        lastStandardBtDevice = null;
-                        lastStandardBtName = "";
-                    }
-                    if (!addr.isEmpty()) {
-                        btBatteryByAddr.remove(addr);
-                        btHfpSignalByAddr.remove(addr);
-                        btRssiSignalByAddr.remove(addr);
+                    // On Car Stereo head units, playing a local streaming app (Spotify, YT Music, JOOX)
+                    // can disconnect/suspend A2DP while the phone remains connected over HFP/Phone Bridge.
+                    // Never wipe phone battery/signal/name on an A2DP-only disconnect!
+                    boolean isCarA2dpOnly = EditionConfig.IS_CAR_STEREO
+                            && BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED.equals(act);
+                    if (!isCarA2dpOnly) {
+                        if (dev == null || isSameBtDevice(lastStandardBtDevice, dev)) {
+                            lastStandardBtDevice = null;
+                            lastStandardBtName = "";
+                        }
+                        if (!addr.isEmpty()) {
+                            clearBtBatteryForAddr(addr);
+                            btHfpSignalByAddr.remove(addr);
+                            btRssiSignalByAddr.remove(addr);
+                        }
                     }
                 }
                 refreshBluetoothAsync();
@@ -659,6 +1067,7 @@ public final class SystemBridge {
                         if (!weatherSyncedOnce || lastWeatherFetchMs == 0L || elapsed >= WEATHER_SYNC_INTERVAL_MS) {
                             refreshWeatherAsync(false);
                         }
+                        scheduleOtaAutoCheck(1_500L);
                     }
                 }
             };
@@ -766,7 +1175,10 @@ public final class SystemBridge {
                                 if (album != null) bcAlbum = album;
                                 if (pkg != null && !pkg.isEmpty()) bcPackage = pkg;
                                 bcPlaying = playing;
-                                if (durationMs > 0L) bcDurationMs = durationMs;
+                                if (playing) {
+                                    lastBtAudioActiveMs = SystemClock.elapsedRealtime();
+                                }
+                                if (durationMs > 0L && durationMs <= MAX_VALID_MEDIA_DURATION_MS) bcDurationMs = durationMs;
                                 if (positionMs >= 0L) {
                                     bcPositionMs = positionMs;
                                     bcUpdateElapsedMs = SystemClock.elapsedRealtime();
@@ -805,7 +1217,8 @@ public final class SystemBridge {
                 });
 
         CarNotificationListener.setCallback(() -> mainHandler.post(() -> {
-            refreshMediaController();
+            mainHandler.removeCallbacks(mediaRefreshDebouncedRunnable);
+            mainHandler.postDelayed(mediaRefreshDebouncedRunnable, 120L);
             refreshBluetoothAsync();
         }));
 
@@ -826,10 +1239,173 @@ public final class SystemBridge {
                             NativeBridge.nativeUpdateVolume(normalPct);
                             listener.onSystemStateUpdated();
                         }));
+
+        this.callAudioRecovery = new CallAudioRecoveryManager(
+                this.appCtx,
+                this.audioManager,
+                this.bgExec,
+                this.mainHandler,
+                new CallAudioRecoveryManager.Callback() {
+                    @Override
+                    public boolean isLocalMediaPlaying() {
+                        if (activeMediaController != null && isStatePlaying(activeMediaController.getPlaybackState())) {
+                            return true;
+                        }
+                        return displayedMediaPlaying
+                                && (displayedMediaSource == MEDIA_SRC_NOTIFICATION
+                                        || displayedMediaSource == MEDIA_SRC_BROADCAST
+                                        || displayedMediaSource == MEDIA_SRC_RAW_AUDIO);
+                    }
+
+                    @Override
+                    public boolean isCarBtMusicPlaying() {
+                        return carStereoBridge.isCarBtMusicCurrentlyPlaying();
+                    }
+
+                    @Override
+                    public boolean isPhoneLinkForeground() {
+                        return phoneLinkFgFlag;
+                    }
+
+                    @Override
+                    public boolean isNwdCarStereo() {
+                        return EditionConfig.IS_CAR_STEREO && carStereoBridge.isNwdPlatform();
+                    }
+
+                    @Override
+                    public boolean isCarHardwareCallActive() {
+                        return EditionConfig.IS_CAR_STEREO && carStereoBridge.isCarHardwareCallActive();
+                    }
+
+                    @Override
+                    public boolean isCarHardwareAudioStuck(boolean expectBtMusic) {
+                        return EditionConfig.IS_CAR_STEREO && carStereoBridge.isCarHardwareAudioStuck(expectBtMusic);
+                    }
+
+                    @Override
+                    public void onCallStartedSuspendAudioEffects() {
+                        if (EditionConfig.IS_CAR_STEREO) {
+                            carStereoBridge.snapshotPreCallHardwareState();
+                        }
+                        // Release session-0 DynamicsProcessing / Equalizer / BassBoost / Virtualizer cleanly
+                        // before AudioFlinger routes into HFP/VOICE_CALL so they NEVER lock attenuated/silent!
+                        if (eqEnabled) {
+                            eqSuspendedForCall = true;
+                            releaseAudioEffects();
+                        }
+                        if (overVolume != null) {
+                            overVolume.resetBoostForSafety(eq13Engine);
+                        }
+                    }
+
+                    @Override
+                    public void onCallEndedRestoreAudioEffects() {
+                        eqSuspendedForCall = false;
+                        // Always tear down any potentially stale session-0 effect handle before rebuilding fresh
+                        releaseAudioEffects();
+                        if (eqEnabled && !lastAppliedEqCsv.isEmpty()) {
+                            applyEqParams(lastAppliedEqCsv);
+                        }
+                    }
+
+                    @Override
+                    public void onCallEndedRecoverCarHardware(
+                            boolean preCallLocalMediaPlaying,
+                            boolean preCallBtMusicPlaying,
+                            boolean phoneLinkFg,
+                            int passIndex) {
+                        carStereoBridge.recoverAudioAfterCall(
+                                preCallLocalMediaPlaying, preCallBtMusicPlaying, phoneLinkFg, passIndex);
+                    }
+
+                    @Override
+                    public void onCallEndedResumePlaybackIfStillPaused(
+                            boolean preCallLocalMediaPlaying,
+                            boolean preCallBtMusicPlaying) {
+                        refreshMediaController();
+                        if (preCallLocalMediaPlaying) {
+                            if (activeMediaController != null) {
+                                try {
+                                    if (!isStatePlaying(activeMediaController.getPlaybackState())) {
+                                        activeMediaController.getTransportControls().play();
+                                        return;
+                                    }
+                                } catch (Throwable ignored) {}
+                            } else if (displayedMediaSource == MEDIA_SRC_NOTIFICATION
+                                    && activeMediaNotification != null && !displayedMediaPlaying) {
+                                PendingIntent pi = activeMediaNotification.playIntent != null
+                                        ? activeMediaNotification.playIntent
+                                        : activeMediaNotification.playPauseIntent;
+                                if (sendPendingIntentSafe(pi, false)) return;
+                            }
+                        }
+                        if (preCallBtMusicPlaying && !phoneLinkFgFlag) {
+                            carStereoBridge.resumeBtAudioAfterCall();
+                        }
+                    }
+
+                    @Override
+                    public void onPostCallSyncVolume() {
+                        syncVolumeToRust(true);
+                    }
+                });
+
+        loadRecentAppsMru();
+        CarAccessibilityService.setConnectionListener(() -> {
+            nativeRecentsConfirmedUnavailable = false;
+        });
     }
 
-    public void setKnownBtPackages(String btPhonePkg, String btMusicPkg) {
-        carStereoBridge.setKnownBtPackages(btPhonePkg, btMusicPkg);
+    public void setKnownBtPackages(String btPhonePkg, String btMusicPkg, String dockBtAudioPkg) {
+        String effectiveMusic = (btMusicPkg != null && !btMusicPkg.isEmpty()) ? btMusicPkg : dockBtAudioPkg;
+        carStereoBridge.setKnownBtPackages(btPhonePkg, effectiveMusic);
+        if (EditionConfig.IS_CAR_STEREO) {
+            BtAudioKeepAliveService.saveDiscoveredBtPackages(appCtx, btPhonePkg, btMusicPkg, dockBtAudioPkg);
+        }
+    }
+
+    public void setKeepBtAudioBgEnabled(boolean enabled) {
+        if (EditionConfig.IS_CAR_STEREO) {
+            BtAudioKeepAliveService.setKeepBtAudioBgEnabled(appCtx, enabled);
+        }
+    }
+
+    private void bindBtKeepAliveService() {
+        if (!EditionConfig.IS_CAR_STEREO || btKeepAliveServiceBound) return;
+        try {
+            Intent svc = new Intent(appCtx, BtAudioKeepAliveService.class);
+            try { appCtx.startService(svc); } catch (Throwable ignored) {}
+            btKeepAliveServiceBound = appCtx.bindService(svc, btKeepAliveServiceConn, Context.BIND_AUTO_CREATE);
+        } catch (Throwable ignored) {
+            btKeepAliveServiceBound = false;
+        }
+    }
+
+    private void unbindBtKeepAliveService() {
+        if (!btKeepAliveServiceBound) return;
+        try {
+            appCtx.unbindService(btKeepAliveServiceConn);
+        } catch (Throwable ignored) {}
+        btKeepAliveServiceBound = false;
+    }
+
+    private static boolean isPhoneLinkBridgePackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        String low = pkg.toLowerCase(Locale.US);
+        return low.contains("zlink") || low.contains("tlink") || low.contains("carlink")
+                || low.contains("phonelink") || low.contains("phoneconnect") || low.contains("carbit") || low.contains("autokit")
+                || low.contains("speedplay") || low.contains("carletter") || low.contains("headunit")
+                || low.contains("easyconn") || low.contains("projection.gearhead");
+    }
+
+    public String[] getCarBtDiagLines() {
+        return carStereoBridge.getBtDiagLines();
+    }
+
+    public void refreshCarBtDiagAsync() {
+        if (EditionConfig.IS_CAR_STEREO) {
+            carStereoBridge.refreshBtDiagnosticsAsync();
+        }
     }
 
     public List<AppEntry> getInstalledApps() {
@@ -841,32 +1417,55 @@ public final class SystemBridge {
         displayBlackout = false;
         registerLauncherAppsCallback();
         loadInstalledAppsAsync();
-        initAudioEffects();
+        // NEVER attach session-0 AudioEffects at startup! Built-in EQ stays 100% bypassed until
+        // explicitly enabled so native hardware/system DSPs are never dropped or over-driven.
         if (overVolume != null) {
-            overVolume.start(eq13Engine);
+            overVolume.start(null);
             NativeBridge.nativeSetDetectedOverVolumeMax(overVolume.getDetectedMaxPct());
         }
+        refreshDetectedDspAsync();
         registerPowerAndAccReceiver();
         registerMediaBroadcastReceiver();
+        registerApi26MediaPlaybackWatcher();
         registerBluetoothTelemetryReceiver();
         registerWifiTrackers();
         initBluetoothProfiles();
+        callAudioRecovery.start();
+        CarNotificationListener.setCallCallback(callAudioRecovery::onCallNotifStateChanged);
         if (EditionConfig.IS_CAR_STEREO) {
             carStereoBridge.start();
-        } else if (localTelemetry != null) {
-            localTelemetry.start(bgExec);
+            BtAudioKeepAliveService.updateLauncherState(true, localNonBtPlayingFlag, false);
+            bindBtKeepAliveService();
+            mainHandler.removeCallbacks(carBtKeepaliveRunnable);
+            mainHandler.postDelayed(carBtKeepaliveRunnable, CAR_BT_KEEPALIVE_MS);
+        } else {
+            if (localTelemetry != null) {
+                localTelemetry.start(bgExec);
+            }
+            if (carStereoBridge.isJancarPlatform()) {
+                carStereoBridge.startJancarVolumeOnly();
+            }
         }
         ensureSessionsListenerRegistered();
         refreshMediaController();
         refreshBluetoothAsync();
         refreshWifiAsync();
         refreshLastCallAsync();
+        callAudioRecovery.onLauncherResumed(phoneLinkFgFlag);
         startLocationUpdates();
         startWeatherSync(true);
+        scheduleLiveTelemetryTicker();
         syncVolumeToRust(false);
         otaUpdater.pushCurrentState();
-        mainHandler.removeCallbacks(otaAutoCheckRunnable);
-        mainHandler.postDelayed(otaAutoCheckRunnable, 12_000L);
+        scheduleOtaAutoCheck(1_500L);
+    }
+
+    private void scheduleLiveTelemetryTicker() {
+        mainHandler.removeCallbacks(liveTelemetryTicker);
+        if (isResumed && !displayBlackout && isDeviceScreenInteractive()) {
+            mainHandler.postDelayed(liveTelemetryTicker, EditionConfig.IS_CAR_STEREO
+                    ? LIVE_TELEMETRY_TICK_CAR_MS : LIVE_TELEMETRY_TICK_STD_MS);
+        }
     }
 
     public void resume() {
@@ -880,28 +1479,62 @@ public final class SystemBridge {
         }
         loadInstalledAppsAsync();
         if (EditionConfig.IS_CAR_STEREO) {
+            phoneLinkFgFlag = false;
+            BtAudioKeepAliveService.updateLauncherState(true, localNonBtPlayingFlag, false);
+            bindBtKeepAliveService();
             carStereoBridge.onLauncherResume();
             carStereoBridge.initCarSinkProfiles();
             carStereoBridge.refreshNwdStateAsync();
-        } else if (localTelemetry != null) {
-            bgExec.execute(localTelemetry::refreshNow);
+            mainHandler.removeCallbacks(carBtKeepaliveRunnable);
+            mainHandler.postDelayed(carBtKeepaliveRunnable, CAR_BT_KEEPALIVE_MS);
+        } else {
+            if (localTelemetry != null) {
+                bgExec.execute(localTelemetry::refreshNow);
+            }
+            if (carStereoBridge.isJancarPlatform()) {
+                carStereoBridge.onLauncherResume();
+            }
         }
         ensureSessionsListenerRegistered();
         refreshMediaController();
         refreshBluetoothAsync();
         refreshWifiAsync();
         refreshLastCallAsync();
+        callAudioRecovery.onLauncherResumed(phoneLinkFgFlag);
         if (isDeviceScreenInteractive()) {
             weatherSyncAllowed = true;
             startLocationUpdates();
             scheduleNextWeatherSync();
+            scheduleLiveTelemetryTicker();
             if (!weatherSyncedOnce
                     || lastWeatherFetchMs == 0L
                     || (System.currentTimeMillis() - lastWeatherFetchMs) >= WEATHER_SYNC_INTERVAL_MS) {
                 refreshWeatherAsync(false);
             }
-            mainHandler.removeCallbacks(otaAutoCheckRunnable);
-            mainHandler.postDelayed(otaAutoCheckRunnable, 12_000L);
+            scheduleOtaAutoCheck(1_500L);
+        }
+    }
+
+    public void setAutoCheckOtaEnabled(boolean enabled) {
+        boolean turnedOn = (!autoCheckOtaEnabled && enabled);
+        autoCheckOtaEnabled = enabled;
+        mainHandler.removeCallbacks(otaAutoCheckRunnable);
+        if (enabled && isResumed && !displayBlackout && isDeviceScreenInteractive()
+                && !otaUpdater.isUpdateAlreadyDetected()) {
+            if (turnedOn) {
+                otaUpdater.checkQuietlyIfDue(true);
+                mainHandler.postDelayed(otaAutoCheckRunnable, OTA_POLL_INTERVAL_MS);
+            } else {
+                mainHandler.postDelayed(otaAutoCheckRunnable, 1_500L);
+            }
+        }
+    }
+
+    private void scheduleOtaAutoCheck(long delayMs) {
+        mainHandler.removeCallbacks(otaAutoCheckRunnable);
+        if (autoCheckOtaEnabled && isResumed && !displayBlackout && isDeviceScreenInteractive()
+                && !otaUpdater.isUpdateAlreadyDetected()) {
+            mainHandler.postDelayed(otaAutoCheckRunnable, delayMs);
         }
     }
 
@@ -926,7 +1559,10 @@ public final class SystemBridge {
     public void pause() {
         isResumed = false;
         mainHandler.removeCallbacks(mediaProgressTicker);
+        mainHandler.removeCallbacks(artRetryRunnable);
+        mainHandler.removeCallbacks(liveTelemetryTicker);
         mainHandler.removeCallbacks(otaAutoCheckRunnable);
+        mainHandler.removeCallbacks(carBtKeepaliveRunnable);
         closeActiveBtGatt();
         if (!isDeviceScreenInteractive()) {
             wasAccOrScreenOff = true;
@@ -937,6 +1573,11 @@ public final class SystemBridge {
             return;
         }
         if (!EditionConfig.IS_CAR_STEREO) {
+            return;
+        }
+        BtAudioKeepAliveService.updateLauncherState(false, localNonBtPlayingFlag, phoneLinkFgFlag);
+        // Never fight BtAudioKeepAliveService's own 700ms headless BT Audio warm-up pulse!
+        if (BtAudioKeepAliveService.isWarmupPulseInProgress()) {
             return;
         }
         if (checkDeepSleepWakeDelta() || wasAccOrScreenOff) {
@@ -998,6 +1639,11 @@ public final class SystemBridge {
         displayBlackout = blackout;
         if (blackout) {
             mainHandler.removeCallbacks(mediaProgressTicker);
+            mainHandler.removeCallbacks(artRetryRunnable);
+            mainHandler.removeCallbacks(liveTelemetryTicker);
+            mainHandler.removeCallbacks(gpsSpeedZeroWatchdogRunnable);
+            mainHandler.removeCallbacks(otaAutoCheckRunnable);
+            mainHandler.removeCallbacks(carBtKeepaliveRunnable);
             closeActiveBtGatt();
             if (EditionConfig.IS_CAR_STEREO) {
                 carStereoBridge.onLauncherPause();
@@ -1007,10 +1653,13 @@ public final class SystemBridge {
         } else if (isDeviceScreenInteractive()) {
             if (EditionConfig.IS_CAR_STEREO) {
                 carStereoBridge.onLauncherResume();
+                mainHandler.removeCallbacks(carBtKeepaliveRunnable);
+                mainHandler.postDelayed(carBtKeepaliveRunnable, CAR_BT_KEEPALIVE_MS);
             }
             weatherSyncAllowed = true;
             startLocationUpdates();
             scheduleNextWeatherSync();
+            scheduleLiveTelemetryTicker();
             if (!weatherSyncedOnce
                     || lastWeatherFetchMs == 0L
                     || (System.currentTimeMillis() - lastWeatherFetchMs) >= WEATHER_SYNC_INTERVAL_MS) {
@@ -1019,6 +1668,7 @@ public final class SystemBridge {
             pushCurrentMediaState();
             refreshBluetoothAsync();
             refreshWifiAsync();
+            scheduleOtaAutoCheck(1_500L);
         }
     }
 
@@ -1026,11 +1676,18 @@ public final class SystemBridge {
         isResumed = false;
         accWakeGuardUntilMs = 0L;
         mainHandler.removeCallbacks(mediaProgressTicker);
+        mainHandler.removeCallbacks(artRetryRunnable);
+        mainHandler.removeCallbacks(liveTelemetryTicker);
+        mainHandler.removeCallbacks(gpsSpeedZeroWatchdogRunnable);
+        mainHandler.removeCallbacks(mediaRefreshDebouncedRunnable);
         mainHandler.removeCallbacks(delayedAppsRefreshRunnable);
         mainHandler.removeCallbacks(returnToHomeIfGuardedRunnable);
         mainHandler.removeCallbacks(btBannerEndRunnable);
         mainHandler.removeCallbacks(otaAutoCheckRunnable);
+        mainHandler.removeCallbacks(carBtKeepaliveRunnable);
         otaUpdater.destroy();
+        CarNotificationListener.setCallCallback(null);
+        callAudioRecovery.destroy();
         if (localTelemetry != null) {
             localTelemetry.stop();
         }
@@ -1040,15 +1697,18 @@ public final class SystemBridge {
         closeActiveBtGatt();
         stopWeatherSync();
         pauseLocationUpdates();
+        unbindBtKeepAliveService();
         carStereoBridge.destroy();
         unregisterLauncherAppsCallback();
         unregisterPowerAndAccReceiver();
         unregisterMediaBroadcastReceiver();
+        unregisterApi26MediaPlaybackWatcher();
         unregisterBluetoothTelemetryReceiver();
         unregisterWifiTrackers();
         closeBluetoothProfiles();
         unregisterSessionsListener();
         detachAllMediaControllers();
+        sessionLastActiveMs.clear();
         releaseAudioEffects();
         bgExec.shutdownNow();
         iconExec.shutdownNow();
@@ -1099,13 +1759,13 @@ public final class SystemBridge {
         String lbl = launcherLabel(first.getLabel(), pkg);
         labels.add(lbl);
         boolean isSys = (first.getApplicationInfo().flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-        found.put(pkg, new AppEntry(pkg, lbl, isSys));
+        found.put(pkg, new AppEntry(pkg, lbl, isSys, first.getComponentName()));
         for (LauncherActivityInfo info : infos) {
             if (info == first) continue;
             String extraLbl = launcherLabel(info.getLabel(), pkg);
             if (!labels.add(extraLbl)) continue; // alias of an icon already listed
             String id = pkg + "/" + info.getComponentName().getClassName();
-            found.put(id, new AppEntry(id, extraLbl, isSys));
+            found.put(id, new AppEntry(id, extraLbl, isSys, info.getComponentName()));
         }
     }
 
@@ -1165,7 +1825,10 @@ public final class SystemBridge {
                         String lbl = lblCs != null ? lblCs.toString().trim() : pkg;
                         if (lbl.isEmpty()) lbl = pkg;
                         boolean isSys = (ri.activityInfo.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                        found.put(pkg, new AppEntry(pkg, lbl, isSys));
+                        ComponentName cn = (ri.activityInfo.name != null)
+                                ? new ComponentName(pkg, ri.activityInfo.name)
+                                : null;
+                        found.put(pkg, new AppEntry(pkg, lbl, isSys, cn));
                     }
                 }
             } catch (Throwable ignored) {}
@@ -1184,7 +1847,10 @@ public final class SystemBridge {
                         String lbl = lblCs != null ? lblCs.toString().trim() : pkg;
                         if (lbl.isEmpty()) lbl = pkg;
                         boolean isSys = (ri.activityInfo.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
-                        found.put(pkg, new AppEntry(pkg, lbl, isSys));
+                        ComponentName cn = (ri.activityInfo.name != null)
+                                ? new ComponentName(pkg, ri.activityInfo.name)
+                                : null;
+                        found.put(pkg, new AppEntry(pkg, lbl, isSys, cn));
                     }
                 }
             } catch (Throwable ignored) {}
@@ -1200,7 +1866,7 @@ public final class SystemBridge {
                         if (pkg == null || pkg.equals(selfPkg) || found.containsKey(pkg)) continue;
                         CharSequence lblCs = ri.loadLabel(pm);
                         String lbl = lblCs != null ? lblCs.toString().trim() : "System EQ";
-                        found.put(pkg, new AppEntry(pkg, lbl, true));
+                        found.put(pkg, new AppEntry(pkg, lbl, true, null));
                     }
                 }
             } catch (Throwable ignored) {}
@@ -1234,6 +1900,7 @@ public final class SystemBridge {
             }
             installedApps = sorted;
             NativeBridge.nativeSetInstalledApps(serialized);
+            refreshDetectedDspAsync();
 
             mainHandler.post(listener::onAppsLoaded);
         });
@@ -1317,6 +1984,14 @@ public final class SystemBridge {
     public boolean launchPackage(String pkg) {
         if (pkg == null || pkg.isEmpty()) return false;
         clearAccWakeGuard();
+        ComponentName cachedCn = null;
+        synchronized (appMap) {
+            AppEntry e = appMap.get(pkg);
+            if (e != null) cachedCn = e.launchComponent;
+        }
+        if (cachedCn != null && launchComponent(cachedCn)) {
+            return true;
+        }
         ComponentName comp = componentOf(pkg);
         if (comp != null) {
             try {
@@ -1334,8 +2009,13 @@ public final class SystemBridge {
                 i = pm.getLeanbackLaunchIntentForPackage(pkg);
             }
             if (i != null) {
+                if (EditionConfig.IS_CAR_STEREO && isPhoneLinkBridgePackage(pkg)) {
+                    phoneLinkFgFlag = true;
+                    BtAudioKeepAliveService.updateLauncherState(false, localNonBtPlayingFlag, true);
+                }
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 appCtx.startActivity(i);
+                recordRecentApp(pkg);
                 return true;
             }
         } catch (Throwable ignored) {}
@@ -1348,11 +2028,32 @@ public final class SystemBridge {
                             Process.myUserHandle(),
                             null,
                             null);
+                    recordRecentApp(pkg);
                     return true;
                 }
             } catch (Throwable ignored) {}
         }
         return false;
+    }
+
+    private boolean launchComponent(ComponentName cn) {
+        if (cn == null) return false;
+        String pkg = cn.getPackageName();
+        try {
+            if (EditionConfig.IS_CAR_STEREO && isPhoneLinkBridgePackage(pkg)) {
+                phoneLinkFgFlag = true;
+                BtAudioKeepAliveService.updateLauncherState(false, localNonBtPlayingFlag, true);
+            }
+            Intent i = new Intent(Intent.ACTION_MAIN);
+            i.addCategory(Intent.CATEGORY_LAUNCHER);
+            i.setComponent(cn);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            appCtx.startActivity(i);
+            recordRecentApp(pkg);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**
@@ -1427,13 +2128,114 @@ public final class SystemBridge {
         }
     }
 
+    private boolean isBlacklistedNonBtApp(String pkg, String label) {
+        if (pkg == null || pkg.isEmpty()) return true;
+        String p = pkg.toLowerCase(Locale.US);
+        String l = (label != null ? label.trim() : "").toLowerCase(Locale.US);
+        if (p.equals(appCtx.getPackageName().toLowerCase(Locale.US))
+                || p.contains("rustcar.launcher")
+                || "com.android.settings".equals(p)) {
+            return true;
+        }
+        if ("bluetooth".equals(l) || "bt phone".equals(l) || "car bluetooth".equals(l)
+                || "บลูทูธ".equals(l) || "โทรศัพท์บลูทูธ".equals(l)) {
+            return false;
+        }
+        if (p.contains("carassistant") || p.contains("assistant") || p.contains("cardriving")
+                || p.contains("driving") || p.contains("carmodel") || p.contains("screensaver")
+                || p.contains("dream") || p.contains("theme") || p.contains("launcher")
+                || p.contains("carinfo") || p.contains("carset") || p.contains("carsetting")
+                || p.contains("dashboard") || p.contains("speedo") || p.contains("monitor")
+                || p.contains("floatball") || p.contains("assistivetouch") || p.contains("zlink")
+                || p.contains("tlink") || p.contains("carlink") || p.contains("carbit")
+                || p.contains("easyconn") || p.contains("mirror") || p.contains("dvr")
+                || p.contains("camera") || p.contains("avin") || p.contains(".radio")
+                || p.contains("fmradio") || p.contains(".dsp") || p.contains("equalizer")
+                || p.contains("musicfx") || p.contains("video") || p.contains("gallery")
+                || p.contains("weather") || p.contains("navi") || p.contains(".maps")
+                || p.contains("mainui") || p.contains("3dcar") || p.contains(".3d.")) {
+            return true;
+        }
+        return l.contains("ผู้ช่วยรถ") || l.contains("ปุ่มผู้ช่วย")
+                || l.contains("การตั้งค่ารถ") || l.contains("ตั้งค่ารถ")
+                || l.contains("ติดตามระบบ") || l.contains("ธีม")
+                || l.contains("car assistant") || l.contains("3d car")
+                || l.contains("cardriving") || l.contains("screensaver")
+                || l.contains("theme") || l.contains("launcher");
+    }
+
+    private ComponentName findBestRealBluetoothComponent() {
+        PackageManager pm = appCtx.getPackageManager();
+        if (pm == null) return null;
+        String selfPkg = appCtx.getPackageName();
+
+        // 1. Scan all CATEGORY_LAUNCHER activities (handles both standalone & multi-activity OEM BT APKs!)
+        ComponentName best = null;
+        int bestScore = 0;
+        try {
+            Intent q = new Intent(Intent.ACTION_MAIN, null);
+            q.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> list = pm.queryIntentActivities(q, PackageManager.MATCH_ALL);
+            if (list != null) {
+                for (ResolveInfo ri : list) {
+                    if (ri == null || ri.activityInfo == null || ri.activityInfo.packageName == null
+                            || ri.activityInfo.name == null) continue;
+                    String pkg = ri.activityInfo.packageName;
+                    if (pkg.equals(selfPkg)) continue;
+                    String lbl = "";
+                    try {
+                        CharSequence cs = ri.loadLabel(pm);
+                        if (cs != null) lbl = cs.toString().trim();
+                    } catch (Throwable ignored) {}
+                    if (isBlacklistedNonBtApp(pkg, lbl)) continue;
+                    String lp = pkg.toLowerCase(Locale.US);
+                    String ll = lbl.toLowerCase(Locale.US);
+                    if (lp.contains("btmusic") || lp.contains("bt.music") || lp.contains("bt_music")
+                            || ll.contains("bt music") || ll.contains("bluetooth audio")
+                            || ll.contains("เพลงบลูทูธ")) {
+                        continue;
+                    }
+                    int sc = 0;
+                    if ("บลูทูธ".equals(ll) || "โทรศัพท์บลูทูธ".equals(ll)
+                            || "bluetooth".equals(ll) || "bt phone".equals(ll) || "car bluetooth".equals(ll)) {
+                        sc += 240;
+                    } else if (ll.contains("บลูทูธ") || ll.contains("bluetooth") || ll.contains("bt phone")) {
+                        sc += 150;
+                    }
+                    if (lp.endsWith(".bt") || lp.contains(".bt.") || lp.contains("btphone")
+                            || lp.contains("bthf") || lp.contains("bluetooth") || lp.contains("gocsdk")) {
+                        sc += 120;
+                    }
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        best = new ComponentName(pkg, ri.activityInfo.name);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (best != null && bestScore >= 120) {
+            return best;
+        }
+        return null;
+    }
+
     public void launchPhone(String phonePkg) {
         clearAccWakeGuard();
-        if (phonePkg != null && !phonePkg.isEmpty() && launchPackage(phonePkg)) {
+        if (phonePkg != null && !phonePkg.isEmpty()
+                && !isBlacklistedNonBtApp(phonePkg, getAppLabel(phonePkg))
+                && launchPackage(phonePkg)) {
             return;
         }
+        if (EditionConfig.IS_CAR_STEREO) {
+            ComponentName realBt = findBestRealBluetoothComponent();
+            if (realBt != null && launchComponent(realBt)) {
+                return;
+            }
+        }
         String carBtPkg = carStereoBridge.getActiveBtPhonePackage();
-        if (carBtPkg != null && !carBtPkg.isEmpty() && launchPackage(carBtPkg)) {
+        if (carBtPkg != null && !carBtPkg.isEmpty()
+                && !isBlacklistedNonBtApp(carBtPkg, getAppLabel(carBtPkg))
+                && launchPackage(carBtPkg)) {
             return;
         }
         try {
@@ -1449,11 +2251,19 @@ public final class SystemBridge {
             openBluetoothSettings();
             return;
         }
-        if (btPhonePkg != null && !btPhonePkg.isEmpty() && launchPackage(btPhonePkg)) {
+        if (btPhonePkg != null && !btPhonePkg.isEmpty()
+                && !isBlacklistedNonBtApp(btPhonePkg, getAppLabel(btPhonePkg))
+                && launchPackage(btPhonePkg)) {
+            return;
+        }
+        ComponentName realBt = findBestRealBluetoothComponent();
+        if (realBt != null && launchComponent(realBt)) {
             return;
         }
         String carBtPkg = carStereoBridge.getActiveBtPhonePackage();
-        if (carBtPkg != null && !carBtPkg.isEmpty() && launchPackage(carBtPkg)) {
+        if (carBtPkg != null && !carBtPkg.isEmpty()
+                && !isBlacklistedNonBtApp(carBtPkg, getAppLabel(carBtPkg))
+                && launchPackage(carBtPkg)) {
             return;
         }
         openBluetoothSettings();
@@ -1521,20 +2331,408 @@ public final class SystemBridge {
         }
     }
 
+    public void onActivityWindowFocusChanged(boolean hasFocus) {
+        activityWindowFocused = hasFocus;
+    }
+
+    public boolean isJancarHardwareVolumeActive() {
+        return carStereoBridge.isJancarPlatform();
+    }
+
     public void openRecentApps() {
         clearAccWakeGuard();
-        if (CarAccessibilityService.openRecents()) {
+        // If native Recents was already verified broken/stripped on this ROM (e.g. Jancar JCRK01 Android 11)
+        // and Accessibility hasn't newly connected, open DriveOS Recent Apps Switcher instantly in 0ms!
+        if (nativeRecentsConfirmedUnavailable) {
+            mainHandler.post(listener::onOpenBuiltInRecentsRequested);
             return;
         }
-        mainHandler.post(() -> {
+
+        final int seq = ++recentsAttemptSeq;
+
+        // Layer 1: Android Accessibility GLOBAL_ACTION_RECENTS (verified via actual window focus loss!)
+        if (CarAccessibilityService.isConnected() && CarAccessibilityService.openRecents()) {
+            mainHandler.postDelayed(() -> {
+                if (seq != recentsAttemptSeq) return;
+                if (!activityWindowFocused || !isResumed) {
+                    // Native Android Overview genuinely took foreground focus!
+                    nativeRecentsConfirmedUnavailable = false;
+                    return;
+                }
+                // SystemUI / Quickstep silently swallowed GLOBAL_ACTION_RECENTS (Jancar Android 11 bug!)
+                tryDirectSystemRecentsOrBuiltInOverlay(seq);
+            }, 260L);
+            return;
+        }
+
+        // Layer 2: Direct StatusBar / SystemUI / Quickstep / OEM Recents without Accessibility
+        tryDirectSystemRecentsOrBuiltInOverlay(seq);
+    }
+
+    private void tryDirectSystemRecentsOrBuiltInOverlay(final int seq) {
+        boolean dispatchedAny = false;
+        // 2A. Hidden IStatusBarService.toggleRecentApps() (works on permissive OEM head units without Accessibility)
+        dispatchedAny |= tryStatusBarServiceRecents();
+        // 2B. Explicit resolved SystemUI / Quickstep / Jancar Recents Activity
+        if (!dispatchedAny) {
+            dispatchedAny |= tryExplicitRecentsActivity();
+        }
+        // 2C. Standard SystemUI & Jancar Recents broadcasts
+        if (!dispatchedAny) {
             try {
-                Toast.makeText(
-                        appCtx,
-                        "Enable 'DriveOS Recent Apps' in Accessibility",
-                        Toast.LENGTH_LONG).show();
+                Intent toggle = new Intent("com.android.systemui.recents.TOGGLE_RECENTS");
+                appCtx.sendBroadcast(toggle);
+                Intent scoped = new Intent("com.android.systemui.recents.TOGGLE_RECENTS");
+                scoped.setPackage("com.android.systemui");
+                appCtx.sendBroadcast(scoped);
+                if (carStereoBridge.isJancarPlatform()) {
+                    appCtx.sendBroadcast(new Intent("com.jancar.action.RECENTS"));
+                    appCtx.sendBroadcast(new Intent("com.jancar.systemui.TOGGLE_RECENTS"));
+                }
+                dispatchedAny = true;
             } catch (Throwable ignored) {}
+        }
+
+        // Layer 3 -> Layer 4: Verify focus actually moved within 280ms; if not, pop DriveOS Recent Apps Switcher!
+        long verifyDelayMs = dispatchedAny ? 280L : 20L;
+        mainHandler.postDelayed(() -> {
+            if (seq != recentsAttemptSeq) return;
+            if (!activityWindowFocused || !isResumed) {
+                nativeRecentsConfirmedUnavailable = false;
+                return;
+            }
+            nativeRecentsConfirmedUnavailable = true;
+            listener.onOpenBuiltInRecentsRequested();
+        }, verifyDelayMs);
+    }
+
+    private boolean tryStatusBarServiceRecents() {
+        try {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            Method getService = sm.getMethod("getService", String.class);
+            Object binderObj = getService.invoke(null, "statusbar");
+            if (!(binderObj instanceof android.os.IBinder)) return false;
+            Class<?> stub = Class.forName("com.android.internal.statusbar.IStatusBarService$Stub");
+            Method asInterface = stub.getMethod("asInterface", android.os.IBinder.class);
+            Object svc = asInterface.invoke(null, binderObj);
+            if (svc == null) return false;
+            Method toggle = svc.getClass().getMethod("toggleRecentApps");
+            toggle.invoke(svc);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean tryExplicitRecentsActivity() {
+        PackageManager pm = appCtx.getPackageManager();
+        if (pm == null) return false;
+        String[][] candidates = {
+                {"com.android.systemui", "com.android.systemui.recents.RecentsActivity"},
+                {"com.android.systemui", "com.android.systemui.recent.RecentsActivity"},
+                {"com.android.systemui", "com.android.systemui.recents.RecentsTvActivity"},
+                {"com.android.launcher3", "com.android.quickstep.RecentsActivity"}
+        };
+        for (String[] c : candidates) {
+            try {
+                Intent i = new Intent();
+                i.setComponent(new ComponentName(c[0], c[1]));
+                ResolveInfo ri = pm.resolveActivity(i, 0);
+                if (ri != null && ri.activityInfo != null && ri.activityInfo.exported) {
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+                    appCtx.startActivity(i);
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Built-in DriveOS Recent Apps MRU Tracker & Task Manager
+    // -------------------------------------------------------------------------
+
+    private void loadRecentAppsMru() {
+        try {
+            SharedPreferences prefs = appCtx.getSharedPreferences(PREFS_RECENT_APPS, Context.MODE_PRIVATE);
+            String raw = prefs.getString(KEY_RECENT_APPS_LIST, "");
+            if (raw == null || raw.isEmpty()) return;
+            synchronized (recentAppsMru) {
+                recentAppsMru.clear();
+                for (String line : raw.split("\n")) {
+                    int tab = line.indexOf('\t');
+                    if (tab <= 0) continue;
+                    String pkg = line.substring(0, tab).trim();
+                    if (pkg.isEmpty() || pkg.equals(appCtx.getPackageName()) || pkg.startsWith("internal://")) {
+                        continue;
+                    }
+                    long ts = 0L;
+                    try { ts = Long.parseLong(line.substring(tab + 1).trim()); } catch (Throwable ignored) {}
+                    recentAppsMru.put(pkg, ts);
+                    if (recentAppsMru.size() >= MAX_RECENT_APPS) break;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void saveRecentAppsMru() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            synchronized (recentAppsMru) {
+                for (Map.Entry<String, Long> e : recentAppsMru.entrySet()) {
+                    sb.append(e.getKey()).append('\t').append(e.getValue()).append('\n');
+                }
+            }
+            appCtx.getSharedPreferences(PREFS_RECENT_APPS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_RECENT_APPS_LIST, sb.toString())
+                    .apply();
+        } catch (Throwable ignored) {}
+    }
+
+    public void recordRecentApp(String pkg) {
+        if (pkg == null || pkg.isEmpty() || pkg.startsWith("internal://") || pkg.equals(appCtx.getPackageName())) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        synchronized (recentAppsMru) {
+            LinkedHashMap<String, Long> updated = new LinkedHashMap<>();
+            updated.put(pkg, now);
+            for (Map.Entry<String, Long> e : recentAppsMru.entrySet()) {
+                if (!pkg.equals(e.getKey())) {
+                    updated.put(e.getKey(), e.getValue());
+                    if (updated.size() >= MAX_RECENT_APPS) break;
+                }
+            }
+            recentAppsMru.clear();
+            recentAppsMru.putAll(updated);
+        }
+        saveRecentAppsMru();
+    }
+
+    @SuppressWarnings("deprecation")
+    public List<RecentAppItem> queryRecentApps() {
+        String selfPkg = appCtx.getPackageName();
+        PackageManager pm = appCtx.getPackageManager();
+
+        String playingPkg = "";
+        if (activeMediaController != null) {
+            String p = safeStr(activeMediaController.getPackageName());
+            if (!p.isEmpty() && isStatePlaying(activeMediaController.getPlaybackState())) {
+                playingPkg = p;
+            }
+        }
+        if (playingPkg.isEmpty() && displayedMediaPlaying && !displayedMediaPackage.isEmpty()) {
+            playingPkg = displayedMediaPackage;
+        }
+
+        // Collect currently running / active notification packages for subtle "Active" indicator
+        HashSet<String> runningPkgs = new HashSet<>();
+        List<String> notifPkgs = CarNotificationListener.getActiveNotificationPackages();
+        runningPkgs.addAll(notifPkgs);
+
+        LinkedHashMap<String, Long> merged = new LinkedHashMap<>();
+
+        // 1. Active media / background video package first
+        if (!playingPkg.isEmpty() && !selfPkg.equals(playingPkg)) {
+            merged.put(playingPkg, System.currentTimeMillis());
+        } else if (!displayedMediaPackage.isEmpty() && !selfPkg.equals(displayedMediaPackage)) {
+            merged.put(displayedMediaPackage, System.currentTimeMillis() - 1000L);
+        } else if (activeMediaController != null) {
+            String p = safeStr(activeMediaController.getPackageName());
+            if (!p.isEmpty() && !selfPkg.equals(p)) {
+                merged.put(p, System.currentTimeMillis() - 1000L);
+            }
+        }
+
+        // 2. Live UsageStats foreground history (if PACKAGE_USAGE_STATS granted by ROM)
+        try {
+            UsageStatsManager usm = (UsageStatsManager) appCtx.getSystemService(Context.USAGE_STATS_SERVICE);
+            if (usm != null) {
+                long now = System.currentTimeMillis();
+                List<UsageStats> stats = usm.queryUsageStats(
+                        UsageStatsManager.INTERVAL_DAILY, now - 24L * 3600_000L, now);
+                if (stats != null && !stats.isEmpty()) {
+                    Collections.sort(stats, (a, b) -> Long.compare(b.getLastTimeUsed(), a.getLastTimeUsed()));
+                    for (UsageStats u : stats) {
+                        if (u == null || u.getLastTimeUsed() <= 0L) continue;
+                        String pkg = u.getPackageName();
+                        if (pkg == null || pkg.isEmpty() || selfPkg.equals(pkg)) continue;
+                        if (!merged.containsKey(pkg) && isLaunchableExternalPackage(pm, pkg)) {
+                            merged.put(pkg, u.getLastTimeUsed());
+                            if (merged.size() >= MAX_RECENT_APPS) break;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        // 3. DriveOS persisted MRU launch history (100% zero-permission, always populated!)
+        synchronized (recentAppsMru) {
+            for (Map.Entry<String, Long> e : recentAppsMru.entrySet()) {
+                String pkg = e.getKey();
+                if (pkg == null || pkg.isEmpty() || selfPkg.equals(pkg)) continue;
+                Long existing = merged.get(pkg);
+                if (existing == null || e.getValue() > existing) {
+                    if (isLaunchableExternalPackage(pm, pkg)) {
+                        merged.put(pkg, e.getValue());
+                    }
+                }
+            }
+        }
+
+        // 4. ActivityManager running tasks / processes (catches apps opened via SWC or OEM bar on Android 7.1-11!)
+        try {
+            ActivityManager am = (ActivityManager) appCtx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                try {
+                    List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(16);
+                    if (tasks != null) {
+                        for (ActivityManager.RunningTaskInfo t : tasks) {
+                            if (t == null || t.baseActivity == null) continue;
+                            String pkg = t.baseActivity.getPackageName();
+                            if (pkg == null || pkg.isEmpty() || selfPkg.equals(pkg)) continue;
+                            runningPkgs.add(pkg);
+                            if (!merged.containsKey(pkg) && isLaunchableExternalPackage(pm, pkg)) {
+                                merged.put(pkg, System.currentTimeMillis() - 5_000L);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                try {
+                    List<ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+                    if (procs != null) {
+                        for (ActivityManager.RunningAppProcessInfo p : procs) {
+                            if (p == null || p.pkgList == null) continue;
+                            for (String pkg : p.pkgList) {
+                                if (pkg == null || pkg.isEmpty() || selfPkg.equals(pkg)) continue;
+                                runningPkgs.add(pkg);
+                                if (p.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+                                        && !merged.containsKey(pkg)
+                                        && isLaunchableExternalPackage(pm, pkg)) {
+                                    merged.put(pkg, System.currentTimeMillis() - 10_000L);
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+
+        // 5. Active notification packages (e.g. Maps turn-by-turn / Phone / Spotify)
+        for (String pkg : notifPkgs) {
+            if (pkg == null || pkg.isEmpty() || selfPkg.equals(pkg)) continue;
+            if (!merged.containsKey(pkg) && isLaunchableExternalPackage(pm, pkg)) {
+                merged.put(pkg, System.currentTimeMillis() - 15_000L);
+            }
+        }
+
+        List<RecentAppItem> out = new ArrayList<>();
+        for (Map.Entry<String, Long> e : merged.entrySet()) {
+            String pkg = e.getKey();
+            String label = getAppLabel(pkg);
+            if (label.isEmpty()) label = pkg;
+            boolean isPlaying = pkg.equals(playingPkg);
+            boolean isRunning = runningPkgs.contains(pkg);
+            out.add(new RecentAppItem(pkg, label, e.getValue(), isPlaying, isRunning));
+        }
+
+        Collections.sort(out, (a, b) -> {
+            if (a.isPlaying != b.isPlaying) return a.isPlaying ? -1 : 1;
+            return Long.compare(b.lastUsedMs, a.lastUsedMs);
         });
-        openAccessibilitySettings();
+        if (out.size() > MAX_RECENT_APPS) {
+            return new ArrayList<>(out.subList(0, MAX_RECENT_APPS));
+        }
+        return out;
+    }
+
+    private boolean isLaunchableExternalPackage(PackageManager pm, String pkg) {
+        if (pkg == null || pkg.isEmpty() || pkg.startsWith("internal://")
+                || pkg.equals(appCtx.getPackageName())
+                || "android".equals(pkg)
+                || "com.android.systemui".equals(pkg)) {
+            return false;
+        }
+        synchronized (appMap) {
+            if (appMap.containsKey(pkg)) return true;
+        }
+        if (pm == null) return false;
+        try {
+            return pm.getLaunchIntentForPackage(pkg) != null
+                    || pm.getLeanbackLaunchIntentForPackage(pkg) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public void switchToRecentApp(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return;
+        clearAccWakeGuard();
+        recordRecentApp(pkg);
+        // 1. Try instant moveTaskToFront when an existing task ID is visible
+        try {
+            ActivityManager am = (ActivityManager) appCtx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                List<ActivityManager.RunningTaskInfo> tasks = am.getRunningTasks(16);
+                if (tasks != null) {
+                    for (ActivityManager.RunningTaskInfo t : tasks) {
+                        if (t != null && t.baseActivity != null && pkg.equals(t.baseActivity.getPackageName())) {
+                            am.moveTaskToFront(t.id, ActivityManager.MOVE_TASK_WITH_HOME);
+                            return;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        // 2. Clean resume-to-front launch intent (never resets user's in-app state!)
+        try {
+            PackageManager pm = appCtx.getPackageManager();
+            Intent i = pm.getLaunchIntentForPackage(pkg);
+            if (i == null) i = pm.getLeanbackLaunchIntentForPackage(pkg);
+            if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                        | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                appCtx.startActivity(i);
+                return;
+            }
+        } catch (Throwable ignored) {}
+        launchPackage(pkg);
+    }
+
+    public void closeRecentApp(String pkg) {
+        if (pkg == null || pkg.isEmpty() || pkg.equals(appCtx.getPackageName())) return;
+        synchronized (recentAppsMru) {
+            recentAppsMru.remove(pkg);
+        }
+        saveRecentAppsMru();
+        killSingleBackgroundPackage(pkg);
+    }
+
+    public void clearAllRecentApps(List<String> pkgs) {
+        synchronized (recentAppsMru) {
+            recentAppsMru.clear();
+        }
+        saveRecentAppsMru();
+        if (pkgs != null) {
+            for (String pkg : pkgs) {
+                killSingleBackgroundPackage(pkg);
+            }
+        }
+    }
+
+    private void killSingleBackgroundPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty() || pkg.equals(appCtx.getPackageName())) return;
+        // On Jancar JCRK01 / ivi-services, ISystem.closeApp(pkg) (#15) cleanly frees RAM at system level!
+        carStereoBridge.closeJancarApp(pkg);
+        try {
+            ActivityManager am = (ActivityManager) appCtx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                am.killBackgroundProcesses(pkg);
+            }
+        } catch (Throwable ignored) {}
     }
 
     // -------------------------------------------------------------------------
@@ -1543,6 +2741,18 @@ public final class SystemBridge {
 
     public void adjustVolume(boolean up) {
         try {
+            // If running on a real Jancar head unit (JCRK01 / RK3326 / AC8227L / AC8257),
+            // ALWAYS route to Jancar ivi-services hardware volume engine in BOTH Car Stereo & Standard builds!
+            if (carStereoBridge.isJancarPlatform()) {
+                int pct = carStereoBridge.adjustVolume(up);
+                if (pct >= 0) {
+                    NativeBridge.nativeUpdateVolume(pct);
+                    listener.onSystemStateUpdated();
+                } else {
+                    syncVolumeToRust(true);
+                }
+                return;
+            }
             if (!EditionConfig.IS_CAR_STEREO && overVolume != null) {
                 int pct = overVolume.adjustVolume(up, eq13Engine);
                 if (pct >= 0) {
@@ -1587,11 +2797,23 @@ public final class SystemBridge {
         } catch (Throwable ignored) {}
     }
 
-    private void initAudioEffects() {
-        if (Build.VERSION.SDK_INT >= 28) {
-            eq13Engine = Api28EqHelper.tryCreate();
+    public void refreshDetectedDspAsync() {
+        bgExec.execute(() -> {
+            try {
+                DspDetector.Result res = DspDetector.detect(appCtx, audioManager);
+                mainHandler.post(() -> {
+                    NativeBridge.nativeUpdateDetectedDsp(res.detected, res.name, res.detail, res.packageName);
+                    listener.onSystemStateUpdated();
+                });
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private void ensureAudioEffectsCreated() {
+        if (eq13Engine == null && Build.VERSION.SDK_INT >= 28) {
+            eq13Engine = Api28EqHelper.tryCreate(EditionConfig.IS_CAR_STEREO);
         }
-        if (eq13Engine == null) {
+        if (eq13Engine == null && equalizer == null) {
             try {
                 equalizer = new Equalizer(0, 0);
                 equalizer.setEnabled(true);
@@ -1599,40 +2821,77 @@ public final class SystemBridge {
                 equalizer = null;
             }
         }
-        try {
-            bassBoost = new BassBoost(0, 0);
-            bassBoost.setEnabled(true);
-        } catch (Throwable ignored) {
+        if (overVolume != null) {
+            overVolume.setEqHelper(eq13Engine);
+        }
+    }
+
+    private void releaseBassBoost() {
+        if (bassBoost != null) {
+            try { bassBoost.setEnabled(false); } catch (Throwable ignored) {}
+            try { bassBoost.release(); } catch (Throwable ignored) {}
             bassBoost = null;
         }
-        try {
-            virtualizer = new Virtualizer(0, 0);
-            virtualizer.setEnabled(true);
-        } catch (Throwable ignored) {
+    }
+
+    private void releaseVirtualizer() {
+        if (virtualizer != null) {
+            try { virtualizer.setEnabled(false); } catch (Throwable ignored) {}
+            try { virtualizer.release(); } catch (Throwable ignored) {}
             virtualizer = null;
         }
     }
 
     public void applyEqParams(String csv) {
         if (csv == null || csv.isEmpty()) return;
+        lastAppliedEqCsv = csv;
         String[] parts = csv.split(",");
         if (parts.length < 7) return;
         try {
+            boolean wantEnabled;
+            int offset;
+            if (parts.length >= 16) {
+                wantEnabled = "1".equals(parts[0].trim());
+                offset = 1;
+            } else {
+                wantEnabled = true;
+                offset = 0;
+            }
+
+            // ZERO-TOUCH BYPASS when Equalizer is OFF: release ALL session-0 AudioEffects so native
+            // hardware/software DSP frequency curves pass through 100% untouched with ZERO drop or clipping!
+            if (!wantEnabled) {
+                eqEnabled = false;
+                eqSuspendedForCall = false;
+                releaseAudioEffects();
+                if (overVolume != null) {
+                    overVolume.setEqHelper(null);
+                }
+                return;
+            }
+
+            eqEnabled = true;
+            // While an incoming/outgoing call is active, defer session-0 AudioEffect creation until hangup!
+            if (eqSuspendedForCall) {
+                return;
+            }
+            ensureAudioEffectsCreated();
+
             float[] gainsDb = new float[13];
             int bassIdx;
             int virtIdx;
-            if (parts.length >= 15) {
+            if (parts.length - offset >= 15) {
                 for (int i = 0; i < 13; i++) {
-                    int val = Math.max(-100, Math.min(100, Integer.parseInt(parts[i].trim())));
+                    int val = Math.max(-100, Math.min(100, Integer.parseInt(parts[offset + i].trim())));
                     gainsDb[i] = val * 0.12f; // -12dB .. +12dB
                 }
-                bassIdx = 13;
-                virtIdx = 14;
+                bassIdx = offset + 13;
+                virtIdx = offset + 14;
             } else {
                 // Legacy 5-band fallback
                 float[] old = new float[5];
                 for (int i = 0; i < 5; i++) {
-                    int val = Math.max(-100, Math.min(100, Integer.parseInt(parts[i].trim())));
+                    int val = Math.max(-100, Math.min(100, Integer.parseInt(parts[offset + i].trim())));
                     old[i] = val * 0.12f;
                 }
                 for (int i = 0; i < 13; i++) {
@@ -1642,33 +2901,70 @@ public final class SystemBridge {
                     float frac = pos - lo;
                     gainsDb[i] = old[lo] + (old[hi] - old[lo]) * frac;
                 }
-                bassIdx = 5;
-                virtIdx = 6;
+                bassIdx = offset + 5;
+                virtIdx = offset + 6;
             }
 
+            int bass = Math.max(0, Math.min(100, Integer.parseInt(parts[bassIdx].trim())));
+            int virt = Math.max(0, Math.min(100, Integer.parseInt(parts[virtIdx].trim())));
+
             if (eq13Engine != null && Build.VERSION.SDK_INT >= 28) {
-                ((Api28EqHelper) eq13Engine).applyGainsDb(gainsDb);
+                // API 28+: Stereo DynamicsProcessing with automatic negative preamp headroom compensation,
+                // integrated smooth low-shelf Bass Boost (eliminating buggy Q11/TQ9 BassBoost HAL clipping!),
+                // and soft mastering limiter. Never stack legacy BassBoost(0, 0) on top.
+                releaseBassBoost();
+                ((Api28EqHelper) eq13Engine).applyGainsAndBass(gainsDb, bass);
             } else if (equalizer != null) {
+                // API 25-27 legacy Equalizer: direct 0 dB headroom curve (no full-mix attenuation when boosting bass)
                 short bands = equalizer.getNumberOfBands();
                 short[] range = equalizer.getBandLevelRange();
                 short minLvl = range[0];
                 short maxLvl = range[1];
                 for (short b = 0; b < bands; b++) {
                     float freqHz = Math.max(20f, equalizer.getCenterFreq(b) / 1000f);
-                    float db = sampleEq13AtFreqHz(gainsDb, freqHz);
-                    float norm = Math.max(0f, Math.min(1f, (db + 12f) / 24f));
-                    short target = (short) (minLvl + Math.round(norm * (maxLvl - minLvl)));
+                    float db = Math.max(-12f, Math.min(12f, sampleEq13AtFreqHz(gainsDb, freqHz)));
+                    int targetMb = Math.round(db * 100f);
+                    short target = (short) Math.max(minLvl, Math.min(maxLvl, targetMb));
                     equalizer.setBandLevel(b, target);
+                }
+
+                // Legacy BassBoost only when > 0, keeping punchy bass without attenuating vocals
+                if (bass > 0) {
+                    if (bassBoost == null) {
+                        try {
+                            bassBoost = new BassBoost(0, 0);
+                            bassBoost.setEnabled(true);
+                        } catch (Throwable ignored) {
+                            bassBoost = null;
+                        }
+                    }
+                    if (bassBoost != null && bassBoost.getStrengthSupported()) {
+                        int cap = EditionConfig.IS_CAR_STEREO ? 650 : 850;
+                        short strength = (short) Math.max(0, Math.min(cap, Math.round(bass * (cap / 100f))));
+                        bassBoost.setStrength(strength);
+                    }
+                } else {
+                    releaseBassBoost();
                 }
             }
 
-            if (bassBoost != null && bassBoost.getStrengthSupported()) {
-                int bass = Integer.parseInt(parts[bassIdx].trim()); // 0..100
-                bassBoost.setStrength((short) Math.max(0, Math.min(1000, bass * 10)));
-            }
-            if (virtualizer != null && virtualizer.getStrengthSupported()) {
-                int virt = Integer.parseInt(parts[virtIdx].trim()); // 0..100
-                virtualizer.setStrength((short) Math.max(0, Math.min(1000, virt * 10)));
+            // Virtualizer: lazy attach ONLY when > 0, softly capped on Car Stereo to avoid phase clipping
+            if (virt > 0) {
+                if (virtualizer == null) {
+                    try {
+                        virtualizer = new Virtualizer(0, 0);
+                        virtualizer.setEnabled(true);
+                    } catch (Throwable ignored) {
+                        virtualizer = null;
+                    }
+                }
+                if (virtualizer != null && virtualizer.getStrengthSupported()) {
+                    int cap = EditionConfig.IS_CAR_STEREO ? 450 : 800;
+                    short strength = (short) Math.max(0, Math.min(cap, Math.round(virt * (cap / 100f))));
+                    virtualizer.setStrength(strength);
+                }
+            } else {
+                releaseVirtualizer();
             }
         } catch (Throwable ignored) {}
     }
@@ -1694,12 +2990,13 @@ public final class SystemBridge {
             try { ((Api28EqHelper) eq13Engine).release(); } catch (Throwable ignored) {}
             eq13Engine = null;
         }
-        try { if (equalizer != null) equalizer.release(); } catch (Throwable ignored) {}
-        try { if (bassBoost != null) bassBoost.release(); } catch (Throwable ignored) {}
-        try { if (virtualizer != null) virtualizer.release(); } catch (Throwable ignored) {}
-        equalizer = null;
-        bassBoost = null;
-        virtualizer = null;
+        if (equalizer != null) {
+            try { equalizer.setEnabled(false); } catch (Throwable ignored) {}
+            try { equalizer.release(); } catch (Throwable ignored) {}
+            equalizer = null;
+        }
+        releaseBassBoost();
+        releaseVirtualizer();
     }
 
     // -------------------------------------------------------------------------
@@ -1723,13 +3020,31 @@ public final class SystemBridge {
             f.addAction("com.android.music.metachanged");
             f.addAction("com.android.music.playstatechanged");
             f.addAction("com.android.music.playbackcomplete");
+            f.addAction("com.android.music.queuechanged");
             f.addAction("com.spotify.music.metadatachanged");
             f.addAction("com.spotify.music.playbackstatechanged");
+            f.addAction("com.maxmpz.audioplayer.TRACK_CHANGED");
+            f.addAction("com.maxmpz.audioplayer.STATUS_CHANGED");
+            f.addAction("org.videolan.vlc.metachanged");
+            f.addAction("org.videolan.vlc.playstatechanged");
+            f.addAction("com.apple.android.music.metachanged");
+            f.addAction("com.soundcloud.android.metachanged");
+            f.addAction("com.pandora.android.metachanged");
             f.addAction("com.htc.music.metachanged");
             f.addAction("com.miui.player.metachanged");
+            f.addAction("com.miui.player.playstatechanged");
             f.addAction("com.sec.android.app.music.metachanged");
+            f.addAction("com.sec.android.app.music.playstatechanged");
             f.addAction("com.amazon.mp3.metachanged");
+            f.addAction("com.amazon.mp3.playstatechanged");
             f.addAction("com.andrew.apollo.metachanged");
+            f.addAction("com.jrtstudio.AnotherMusicPlayer.metachanged");
+            f.addAction("com.jrtstudio.AnotherMusicPlayer.playstatechanged");
+            f.addAction("com.doubleTwist.androidPlayer.metachanged");
+            f.addAction("com.doubleTwist.androidPlayer.playstatechanged");
+            f.addAction("com.sonyericsson.music.metachanged");
+            f.addAction("com.sonyericsson.music.playbackcontrol.ACTION_TRACK_STARTED");
+            f.addAction("com.sonyericsson.music.playbackcontrol.ACTION_PAUSED");
             f.addAction("fm.last.android.metachanged");
             if (Build.VERSION.SDK_INT >= 33) {
                 appCtx.registerReceiver(mediaBroadcastReceiver, f, Context.RECEIVER_EXPORTED);
@@ -1746,6 +3061,46 @@ public final class SystemBridge {
             appCtx.unregisterReceiver(mediaBroadcastReceiver);
         } catch (Throwable ignored) {}
         mediaBroadcastRegistered = false;
+    }
+
+    private void registerApi26MediaPlaybackWatcher() {
+        if (Build.VERSION.SDK_INT < 26 || audioManager == null || api26MediaPlaybackCallback != null) return;
+        try {
+            api26MediaPlaybackCallback = Api26MediaPlaybackHelper.register(
+                    audioManager,
+                    mainHandler,
+                    active -> {
+                        boolean prev = api26MediaAudioActive;
+                        api26MediaAudioActive = active;
+                        if (active) {
+                            lastLocalMediaActiveMs = SystemClock.elapsedRealtime();
+                        }
+                        if (active != prev || displayedMediaSource == MEDIA_SRC_NONE
+                                || displayedMediaSource == MEDIA_SRC_NOTIFICATION
+                                || displayedMediaSource == MEDIA_SRC_RAW_AUDIO) {
+                            mainHandler.removeCallbacks(mediaRefreshDebouncedRunnable);
+                            mainHandler.postDelayed(mediaRefreshDebouncedRunnable, 180L);
+                        }
+                    });
+        } catch (Throwable ignored) {}
+    }
+
+    private void unregisterApi26MediaPlaybackWatcher() {
+        if (Build.VERSION.SDK_INT < 26 || audioManager == null || api26MediaPlaybackCallback == null) return;
+        try {
+            Api26MediaPlaybackHelper.unregister(audioManager, api26MediaPlaybackCallback);
+        } catch (Throwable ignored) {}
+        api26MediaPlaybackCallback = null;
+        api26MediaAudioActive = false;
+    }
+
+    private boolean isSystemMediaAudioActive() {
+        if (api26MediaAudioActive) return true;
+        try {
+            return audioManager != null && audioManager.isMusicActive();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private void ensureSessionsListenerRegistered() {
@@ -1773,51 +3128,156 @@ public final class SystemBridge {
 
     public void refreshMediaController() {
         ensureSessionsListenerRegistered();
+        List<MediaController> mgrList = null;
         try {
             if (mediaSessionManager == null) {
                 mediaSessionManager = (MediaSessionManager) appCtx.getSystemService(Context.MEDIA_SESSION_SERVICE);
             }
             if (mediaSessionManager != null) {
                 ComponentName cn = new ComponentName(appCtx, CarNotificationListener.class);
-                List<MediaController> list = mediaSessionManager.getActiveSessions(cn);
-                applyActiveSessions(list);
-                return;
+                mgrList = mediaSessionManager.getActiveSessions(cn);
             }
         } catch (SecurityException ignored) {
-            // Notification access not yet granted; fall through to broadcast / access prompt
+            // Notification access not yet granted; fall through to notification/broadcast/raw-audio paths
         } catch (Throwable ignored) {}
+
+        List<MediaController> merged = mergeNotificationMediaSessions(mgrList);
+        if (!merged.isEmpty() || !trackedControllers.isEmpty()) {
+            applyActiveSessions(merged);
+            return;
+        }
         pushCurrentMediaState();
     }
 
-    private void applyActiveSessions(List<MediaController> list) {
-        detachAllMediaControllers();
-        if (list != null) {
-            for (final MediaController mc : list) {
+    /**
+     * Merges active MediaSessions from MediaSessionManager with MediaSession.Tokens embedded inside
+     * active media/video notifications (catches background browsers, video players & Media3 sessions
+     * that MediaSessionManager.getActiveSessions() occasionally omits on Android 11-16 and OEM ROMs).
+     */
+    private List<MediaController> mergeNotificationMediaSessions(List<MediaController> mgrList) {
+        ArrayList<MediaController> merged = new ArrayList<>();
+        String selfPkg = appCtx.getPackageName();
+        if (mgrList != null) {
+            for (int i = 0; i < mgrList.size(); i++) {
+                MediaController mc = mgrList.get(i);
                 if (mc == null) continue;
-                MediaController.Callback cb = new MediaController.Callback() {
-                    @Override
-                    public void onMetadataChanged(MediaMetadata metadata) {
-                        reselectBestControllerAndPush();
-                    }
-
-                    @Override
-                    public void onPlaybackStateChanged(PlaybackState state) {
-                        reselectBestControllerAndPush();
-                    }
-
-                    @Override
-                    public void onSessionDestroyed() {
-                        mainHandler.post(SystemBridge.this::refreshMediaController);
-                    }
-                };
-                try {
-                    mc.registerCallback(cb, mainHandler);
-                    trackedControllers.add(mc);
-                    controllerCallbacks.put(mc, cb);
-                } catch (Throwable ignored) {}
+                String pkg = safeStr(mc.getPackageName());
+                if (selfPkg.equals(pkg) || isExcludedMediaSessionPackage(pkg)) continue;
+                if (!containsSessionToken(merged, mc.getSessionToken())) {
+                    merged.add(mc);
+                }
             }
         }
+        List<CarNotificationListener.MediaNotificationInfo> notifs =
+                CarNotificationListener.findAllMediaNotifications(appCtx);
+        for (int i = 0; i < notifs.size(); i++) {
+            CarNotificationListener.MediaNotificationInfo ni = notifs.get(i);
+            if (ni == null || ni.sessionToken == null) continue;
+            if (selfPkg.equals(ni.packageName) || isExcludedMediaSessionPackage(ni.packageName)) continue;
+            if (containsSessionToken(merged, ni.sessionToken)) continue;
+            try {
+                MediaController mc = new MediaController(appCtx, ni.sessionToken);
+                merged.add(mc);
+            } catch (Throwable ignored) {}
+        }
+        return merged;
+    }
+
+    private static boolean containsSessionToken(List<MediaController> list, MediaSession.Token token) {
+        if (token == null) return false;
+        for (int i = 0; i < list.size(); i++) {
+            MediaController existing = list.get(i);
+            if (existing != null && token.equals(existing.getSessionToken())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isExcludedMediaSessionPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        String lp = pkg.toLowerCase(Locale.US);
+        return lp.contains("telecom") || lp.contains("incallui") || lp.contains("dialer");
+    }
+
+    private boolean hasSameSessionTokens(List<MediaController> next) {
+        if (next.size() != trackedControllers.size()) return false;
+        for (int i = 0; i < next.size(); i++) {
+            MediaController a = next.get(i);
+            MediaController b = trackedControllers.get(i);
+            if (a == null || b == null) return false;
+            MediaSession.Token ta = a.getSessionToken();
+            MediaSession.Token tb = b.getSessionToken();
+            if (ta == null || !ta.equals(tb)) return false;
+        }
+        return true;
+    }
+
+    private void applyActiveSessions(List<MediaController> list) {
+        List<MediaController> safeList = (list != null) ? list : Collections.emptyList();
+        if (hasSameSessionTokens(safeList)) {
+            reselectBestControllerAndPush();
+            return;
+        }
+        detachAllMediaControllers();
+        for (int i = 0; i < safeList.size(); i++) {
+            final MediaController mc = safeList.get(i);
+            if (mc == null) continue;
+            MediaController.Callback cb = new MediaController.Callback() {
+                @Override
+                public void onMetadataChanged(MediaMetadata metadata) {
+                    markSessionTouched(mc);
+                    reselectBestControllerAndPush();
+                }
+
+                @Override
+                public void onPlaybackStateChanged(PlaybackState state) {
+                    if (isStatePlaying(state)) {
+                        markSessionTouched(mc);
+                    }
+                    reselectBestControllerAndPush();
+                }
+
+                @Override
+                public void onQueueChanged(List<MediaSession.QueueItem> queue) {
+                    reselectBestControllerAndPush();
+                }
+
+                @Override
+                public void onExtrasChanged(Bundle extras) {
+                    reselectBestControllerAndPush();
+                }
+
+                @Override
+                public void onSessionDestroyed() {
+                    mainHandler.post(SystemBridge.this::refreshMediaController);
+                }
+            };
+            try {
+                mc.registerCallback(cb, mainHandler);
+                trackedControllers.add(mc);
+                controllerCallbacks.put(mc, cb);
+            } catch (Throwable ignored) {}
+        }
         reselectBestControllerAndPush();
+    }
+
+    private void markSessionTouched(MediaController mc) {
+        if (mc == null) return;
+        MediaSession.Token token = mc.getSessionToken();
+        long now = SystemClock.elapsedRealtime();
+        if (token != null) {
+            sessionLastActiveMs.put(token, now);
+            if (sessionLastActiveMs.size() > 24) {
+                sessionLastActiveMs.clear();
+                sessionLastActiveMs.put(token, now);
+            }
+        }
+        if (!isOemBluetoothPackage(safeStr(mc.getPackageName()))) {
+            lastLocalMediaActiveMs = now;
+        } else {
+            lastBtAudioActiveMs = now;
+        }
     }
 
     private void detachAllMediaControllers() {
@@ -1835,37 +3295,87 @@ public final class SystemBridge {
     }
 
     private void reselectBestControllerAndPush() {
-        activeMediaController = pickBestController(trackedControllers);
-        pushCurrentMediaState();
+        List<CarNotificationListener.MediaNotificationInfo> allNotifs =
+                CarNotificationListener.findAllMediaNotifications(appCtx);
+        activeMediaController = pickBestController(trackedControllers, allNotifs);
+        pushCurrentMediaState(allNotifs);
     }
 
-    private MediaController pickBestController(List<MediaController> list) {
+    private MediaController pickBestController(
+            List<MediaController> list,
+            List<CarNotificationListener.MediaNotificationInfo> allNotifs) {
         if (list == null || list.isEmpty()) return null;
+        boolean sysAudioActive = isSystemMediaAudioActive();
+        long mostRecentTouchMs = 0L;
+        for (int i = 0; i < list.size(); i++) {
+            MediaController mc = list.get(i);
+            if (mc == null) continue;
+            MediaSession.Token tok = mc.getSessionToken();
+            if (isStatePlaying(mc.getPlaybackState())) {
+                markSessionTouched(mc);
+            }
+            Long t = tok != null ? sessionLastActiveMs.get(tok) : null;
+            if (t != null && t > mostRecentTouchMs) mostRecentTouchMs = t;
+        }
+
         MediaController best = null;
         int bestScore = Integer.MIN_VALUE;
         for (int i = 0; i < list.size(); i++) {
             MediaController mc = list.get(i);
             if (mc == null) continue;
+            String pkg = safeStr(mc.getPackageName());
+            if (appCtx.getPackageName().equals(pkg) || isExcludedMediaSessionPackage(pkg)) continue;
+
             PlaybackState ps = mc.getPlaybackState();
             MediaMetadata meta = mc.getMetadata();
+            MediaDescription qDesc = findActiveQueueDescription(mc, ps);
+            CarNotificationListener.MediaNotificationInfo notif = matchNotificationForController(mc, allNotifs);
             int state = ps != null ? ps.getState() : PlaybackState.STATE_NONE;
 
-            int score = 0;
-            if (state == PlaybackState.STATE_PLAYING) score += 1000;
-            else if (state == PlaybackState.STATE_BUFFERING
-                    || state == PlaybackState.STATE_CONNECTING
-                    || state == PlaybackState.STATE_FAST_FORWARDING
-                    || state == PlaybackState.STATE_REWINDING) score += 700;
-            else if (state == PlaybackState.STATE_PAUSED) score += 300;
-            else if (state == PlaybackState.STATE_STOPPED) score += 50;
+            boolean hasTitle = (meta != null && !extractMetaTitle(meta).isEmpty())
+                    || (qDesc != null && !charSeqToStr(qDesc.getTitle()).isEmpty())
+                    || (notif != null && !notif.title.isEmpty());
+            boolean hasArt = (meta != null && hasAnyArtwork(meta))
+                    || (qDesc != null && (qDesc.getIconBitmap() != null || qDesc.getIconUri() != null))
+                    || (notif != null && notif.artwork != null);
 
-            boolean hasTitle = meta != null && !extractMetaTitle(meta).isEmpty();
-            boolean hasArt = meta != null && hasAnyArtwork(meta);
+            int score = 0;
+            if (state == PlaybackState.STATE_PLAYING) {
+                score += 1000;
+            } else if (isStatePlaying(ps)) {
+                score += 820; // BUFFERING / CONNECTING / FF / REW / SKIPPING_*
+            } else if (state == PlaybackState.STATE_PAUSED) {
+                score += 300;
+            } else if (state == PlaybackState.STATE_STOPPED) {
+                score += 80;
+            } else if (state == PlaybackState.STATE_NONE) {
+                // Some browsers, WebViews & video players leave PlaybackState at NONE while streaming audio!
+                if (notif != null && notif.playStateHint == 1) {
+                    score += 850;
+                } else if (sysAudioActive && (hasTitle || (notif != null && notif.ongoing))) {
+                    score += 550;
+                } else if (hasTitle || hasArt) {
+                    score += 160;
+                }
+            }
+
             if (hasTitle) score += 150;
             if (hasArt) score += 60;
+            if (notif != null && notif.ongoing) score += 80;
+            if (notif != null && notif.playStateHint == 1 && state != PlaybackState.STATE_PAUSED) score += 90;
+
+            MediaSession.Token tok = mc.getSessionToken();
+            Long touched = tok != null ? sessionLastActiveMs.get(tok) : null;
+            if (touched != null && mostRecentTouchMs > 0L && touched == mostRecentTouchMs) {
+                score += 120;
+            }
             if (i == 0) score += 10; // slight preference for Android's top-ranked active session
 
-            if (score > bestScore && (score >= 150 || state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_PAUSED)) {
+            boolean eligible = (score >= 120)
+                    || isStatePlaying(ps)
+                    || state == PlaybackState.STATE_PAUSED
+                    || (notif != null && notif.ongoing);
+            if (eligible && score > bestScore) {
                 bestScore = score;
                 best = mc;
             }
@@ -1873,105 +3383,247 @@ public final class SystemBridge {
         return best;
     }
 
+    private static CarNotificationListener.MediaNotificationInfo matchNotificationForController(
+            MediaController mc,
+            List<CarNotificationListener.MediaNotificationInfo> allNotifs) {
+        if (mc == null || allNotifs == null || allNotifs.isEmpty()) return null;
+        MediaSession.Token tok = mc.getSessionToken();
+        String pkg = safeStr(mc.getPackageName());
+        CarNotificationListener.MediaNotificationInfo pkgFallback = null;
+        for (int i = 0; i < allNotifs.size(); i++) {
+            CarNotificationListener.MediaNotificationInfo ni = allNotifs.get(i);
+            if (ni == null) continue;
+            if (tok != null && tok.equals(ni.sessionToken)) {
+                return ni;
+            }
+            if (!pkg.isEmpty() && pkg.equals(ni.packageName) && pkgFallback == null) {
+                pkgFallback = ni;
+            }
+        }
+        return pkgFallback;
+    }
+
+    private static CarNotificationListener.MediaNotificationInfo pickBestPureNotificationPlayer(
+            List<CarNotificationListener.MediaNotificationInfo> allNotifs) {
+        if (allNotifs == null || allNotifs.isEmpty()) return null;
+        CarNotificationListener.MediaNotificationInfo best = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (int i = 0; i < allNotifs.size(); i++) {
+            CarNotificationListener.MediaNotificationInfo ni = allNotifs.get(i);
+            if (ni == null || ni.sessionToken != null) continue; // Session-backed ones are already in MediaController pool
+            if (ni.title.isEmpty() && !ni.hasTransportControls()) continue;
+            int score = 20;
+            if (ni.playStateHint == 1) score += 200;
+            else if (ni.playStateHint == 0) score += 60;
+            if (ni.ongoing) score += 80;
+            if (ni.hasTransportControls()) score += 70;
+            if (ni.strictMediaStyle) score += 50;
+            if (ni.artwork != null) score += 30;
+            if (score > bestScore || (score == bestScore && best != null && ni.postTime > best.postTime)) {
+                bestScore = score;
+                best = ni;
+            }
+        }
+        return best;
+    }
+
+    private boolean isOemBluetoothPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        if (pkg.equals(carStereoBridge.getActiveBtMusicPackage())
+                || pkg.equals(carStereoBridge.getActiveBtPhonePackage())) {
+            return true;
+        }
+        String lp = pkg.toLowerCase(Locale.US);
+        return lp.contains("btmusic") || lp.contains("bt.music") || lp.contains("bt_music")
+                || lp.contains("btaudio") || lp.contains("bt_audio") || lp.contains("bluetooth");
+    }
+
+    private boolean isControllerEffectivelyPlaying(
+            MediaController mc,
+            CarNotificationListener.MediaNotificationInfo notif,
+            boolean sysAudioActive) {
+        if (mc == null) return false;
+        PlaybackState ps = mc.getPlaybackState();
+        if (isStatePlaying(ps)) return true;
+        int st = ps != null ? ps.getState() : PlaybackState.STATE_NONE;
+        if (st == PlaybackState.STATE_NONE) {
+            if (notif != null && notif.playStateHint == 1) return true;
+            if (sysAudioActive && notif != null && notif.ongoing) return true;
+        }
+        return false;
+    }
+
+    private void updateCarLocalPlayingFlag(boolean nonBtPlaying) {
+        if (EditionConfig.IS_CAR_STEREO) {
+            localNonBtPlayingFlag = nonBtPlaying;
+            BtAudioKeepAliveService.updateLauncherState(isResumed, nonBtPlaying, phoneLinkFgFlag);
+        }
+    }
+
     private void pushCurrentMediaState() {
+        pushCurrentMediaState(CarNotificationListener.findAllMediaNotifications(appCtx));
+    }
+
+    private void pushCurrentMediaState(List<CarNotificationListener.MediaNotificationInfo> allNotifs) {
         mainHandler.removeCallbacks(mediaProgressTicker);
 
+        boolean sysAudioActive = isSystemMediaAudioActive();
         MediaController mc = activeMediaController;
+        CarNotificationListener.MediaNotificationInfo mcNotif = matchNotificationForController(mc, allNotifs);
+        boolean mcPlaying = isControllerEffectivelyPlaying(mc, mcNotif, sysAudioActive);
+
+        CarNotificationListener.MediaNotificationInfo pureNotif = pickBestPureNotificationPlayer(allNotifs);
+        boolean pureNotifPlaying = pureNotif != null && (
+                pureNotif.playStateHint == 1
+                        || (pureNotif.playStateHint < 0 && pureNotif.ongoing && sysAudioActive));
+
         CarStereoBridge.BtAudioSnapshot btAudio = carStereoBridge.getBtAudioSnapshot();
         boolean btPlaying = btAudio.available && btAudio.playing;
-        boolean oemBroadcastActive = (!bcTitle.isEmpty() && bcPlaying) || btPlaying;
+        boolean bcActive = !bcTitle.isEmpty() && bcPlaying;
 
-        // If Car Stereo Bluetooth Audio (or OEM BT Music) is actively playing while a local MediaSession
-        // is paused, prefer the live Bluetooth Audio playback immediately.
-        if (mc != null && oemBroadcastActive && !isStatePlaying(mc.getPlaybackState())) {
-            mc = null;
+        if (btPlaying) {
+            lastBtAudioActiveMs = SystemClock.elapsedRealtime();
+        }
+        if ((mcPlaying && mc != null && !isOemBluetoothPackage(safeStr(mc.getPackageName())))
+                || pureNotifPlaying || bcActive) {
+            lastLocalMediaActiveMs = SystemClock.elapsedRealtime();
         }
 
-        // Tier 2 check: if no MediaSession controller is active, inspect active media notifications
-        CarNotificationListener.MediaNotificationInfo notifInfo = null;
-        if (mc == null && !oemBroadcastActive) {
-            notifInfo = CarNotificationListener.findActiveMediaNotification(appCtx);
-            if (notifInfo != null && notifInfo.sessionToken != null) {
-                try {
-                    mc = new MediaController(appCtx, notifInfo.sessionToken);
-                    activeMediaController = mc;
-                } catch (Throwable ignored) {}
+        // Priority Phase 1: Any LIVE actively playing source always wins!
+        int chosen = MEDIA_SRC_NONE;
+        if (mc != null && mcPlaying) {
+            chosen = MEDIA_SRC_SESSION;
+        } else if (pureNotif != null && pureNotifPlaying) {
+            chosen = MEDIA_SRC_NOTIFICATION;
+        } else if (btPlaying) {
+            chosen = MEDIA_SRC_BT_AUDIO;
+        } else if (bcActive) {
+            chosen = MEDIA_SRC_BROADCAST;
+        } else {
+            // Priority Phase 2: All sources paused/idle -> keep the most recently active paused player
+            // so Car Stereo BT Audio NEVER steals Play/Next/Prev from paused YouTube / VLC / MX / Spotify!
+            boolean preferBtPaused = btAudio.available && (lastBtAudioActiveMs > lastLocalMediaActiveMs);
+            if (preferBtPaused) {
+                chosen = MEDIA_SRC_BT_AUDIO;
+            } else if (mc != null) {
+                chosen = MEDIA_SRC_SESSION;
+            } else if (pureNotif != null) {
+                chosen = MEDIA_SRC_NOTIFICATION;
+            } else if (btAudio.available) {
+                chosen = MEDIA_SRC_BT_AUDIO;
+            } else if (!bcTitle.isEmpty()) {
+                chosen = MEDIA_SRC_BROADCAST;
+            } else if (sysAudioActive) {
+                chosen = MEDIA_SRC_RAW_AUDIO;
             }
         }
 
-        if (mc != null) {
+        // Render chosen source
+        if (chosen == MEDIA_SRC_SESSION && mc != null) {
             MediaMetadata meta = mc.getMetadata();
             PlaybackState ps = mc.getPlaybackState();
+            MediaDescription qDesc = findActiveQueueDescription(mc, ps);
             String pkg = safeStr(mc.getPackageName());
             String appLbl = getAppLabel(pkg);
 
-            String title = meta != null ? extractMetaTitle(meta) : "";
-            String artist = meta != null ? extractMetaArtist(meta) : "";
-            String album = meta != null ? extractMetaAlbum(meta) : "";
-            long duration = meta != null ? Math.max(0L, meta.getLong(MediaMetadata.METADATA_KEY_DURATION)) : 0L;
+            String title = firstNonEmpty(
+                    meta != null ? extractMetaTitle(meta) : "",
+                    qDesc != null ? charSeqToStr(qDesc.getTitle()) : "");
+            String artist = firstNonEmpty(
+                    meta != null ? extractMetaArtist(meta) : "",
+                    qDesc != null ? charSeqToStr(qDesc.getSubtitle()) : "");
+            String album = firstNonEmpty(
+                    meta != null ? extractMetaAlbum(meta) : "",
+                    qDesc != null ? charSeqToStr(qDesc.getDescription()) : "");
+            long duration = sanitizeDurationMs(
+                    meta != null ? meta.getLong(MediaMetadata.METADATA_KEY_DURATION) : 0L);
 
-            // Fill any missing text fields from active notification if available
-            if (title.isEmpty() || artist.isEmpty()) {
-                CarNotificationListener.MediaNotificationInfo ni = notifInfo != null
-                        ? notifInfo
-                        : CarNotificationListener.findActiveMediaNotification(appCtx);
-                if (ni != null && (pkg.isEmpty() || pkg.equals(ni.packageName))) {
-                    if (title.isEmpty()) title = ni.title;
-                    if (artist.isEmpty()) artist = ni.artist;
-                    if (album.isEmpty()) album = ni.album;
-                }
+            if (mcNotif != null) {
+                if (title.isEmpty()) title = mcNotif.title;
+                if (artist.isEmpty()) artist = mcNotif.artist;
+                if (album.isEmpty()) album = mcNotif.album;
             }
             if (title.isEmpty()) title = appLbl.isEmpty() ? "Media Playing" : appLbl;
-            if (album.isEmpty() && !appLbl.isEmpty() && !appLbl.equalsIgnoreCase(title) && !appLbl.equalsIgnoreCase(artist)) {
+            if (album.isEmpty() && !appLbl.isEmpty()
+                    && !appLbl.equalsIgnoreCase(title) && !appLbl.equalsIgnoreCase(artist)) {
                 album = appLbl;
             }
 
-            boolean playing = isStatePlaying(ps);
-            long livePosMs = computeLivePositionMs(ps, duration);
+            displayedMediaSource = MEDIA_SRC_SESSION;
+            displayedMediaPlaying = mcPlaying;
+            displayedMediaPackage = pkg;
+            activeMediaNotification = mcNotif;
+            updateCarLocalPlayingFlag(mcPlaying && !isOemBluetoothPackage(pkg));
+
+            String trackKey = pkg + "|" + title + "|" + duration;
+            if (!trackKey.equals(currentMediaTrackKey)) {
+                currentMediaTrackKey = trackKey;
+                currentTrackStartElapsedMs = SystemClock.elapsedRealtime();
+                if (!trackKey.equals(lastSeekTrackKey)) {
+                    lastSeekTargetMs = -1L;
+                }
+            }
+
+            long livePosMs = computeLivePositionMs(ps, duration, trackKey);
             float progress = duration > 0L
                     ? Math.max(0f, Math.min(1f, (float) livePosMs / (float) duration))
                     : 0f;
 
-            NativeBridge.nativeUpdateMedia(title, artist, album, pkg, playing, progress, livePosMs, duration);
-            resolveAlbumArtAsync(pkg, title, meta, notifInfo != null ? notifInfo.artwork : null);
+            NativeBridge.nativeUpdateMedia(title, artist, album, pkg, mcPlaying, progress, livePosMs, duration);
+            resolveAlbumArtAsync(pkg, title, meta, qDesc, mcNotif != null ? mcNotif.artwork : null);
+            if (EditionConfig.IS_CAR_STEREO && !pkg.equals(lastMediaSourcePkg)) {
+                lastMediaSourcePkg = pkg;
+                refreshBluetoothAsync();
+            }
             listener.onSystemStateUpdated();
 
-            if (isResumed && playing && duration > 0L) {
-                mainHandler.postDelayed(mediaProgressTicker, 1000L);
+            if (isResumed && isStateStrictlyPlaying(ps) && duration > 0L) {
+                mainHandler.postDelayed(mediaProgressTicker, MEDIA_TICK_INTERVAL_MS);
             }
             return;
         }
 
-        // Pure Notification fallback (for players with MediaStyle notification but no token)
-        if (notifInfo != null && !notifInfo.title.isEmpty()) {
-            boolean musicActive = audioManager != null && audioManager.isMusicActive();
-            String appLbl = getAppLabel(notifInfo.packageName);
-            String album = !notifInfo.album.isEmpty() ? notifInfo.album : appLbl;
-            NativeBridge.nativeUpdateMedia(
-                    notifInfo.title,
-                    notifInfo.artist,
-                    album,
-                    safeStr(notifInfo.packageName),
-                    musicActive,
-                    0f,
-                    0L,
-                    0L);
-            resolveAlbumArtAsync(notifInfo.packageName, notifInfo.title, null, notifInfo.artwork);
+        if (chosen == MEDIA_SRC_NOTIFICATION && pureNotif != null) {
+            String pkg = safeStr(pureNotif.packageName);
+            String appLbl = getAppLabel(pkg);
+            String title = !pureNotif.title.isEmpty()
+                    ? pureNotif.title
+                    : (appLbl.isEmpty() ? "Media Playing" : appLbl);
+            String artist = pureNotif.artist;
+            String album = !pureNotif.album.isEmpty()
+                    ? pureNotif.album
+                    : (!appLbl.equalsIgnoreCase(title) && !appLbl.equalsIgnoreCase(artist) ? appLbl : "");
+
+            displayedMediaSource = MEDIA_SRC_NOTIFICATION;
+            displayedMediaPlaying = pureNotifPlaying;
+            displayedMediaPackage = pkg;
+            activeMediaNotification = pureNotif;
+            updateCarLocalPlayingFlag(pureNotifPlaying && !isOemBluetoothPackage(pkg));
+
+            NativeBridge.nativeUpdateMedia(title, artist, album, pkg, pureNotifPlaying, 0f, 0L, 0L);
+            resolveAlbumArtAsync(pkg, title, null, null, pureNotif.artwork);
             listener.onSystemStateUpdated();
             return;
         }
 
-        // Tier 3A: Car Stereo Native Bluetooth Audio (NWD BTFeature / A2DP Sink / OEM BT Music)
-        if (btAudio.available) {
+        if (chosen == MEDIA_SRC_BT_AUDIO && btAudio.available) {
             boolean playing = btAudio.playing;
+            long dur = sanitizeDurationMs(btAudio.durationMs);
             long pos = Math.max(0L, btAudio.positionMs);
             if (playing && btAudio.updateElapsedMs > 0L) {
                 pos += (SystemClock.elapsedRealtime() - btAudio.updateElapsedMs);
             }
-            if (btAudio.durationMs > 0L) pos = Math.min(pos, btAudio.durationMs);
-            float progress = btAudio.durationMs > 0L
-                    ? Math.max(0f, Math.min(1f, (float) pos / (float) btAudio.durationMs))
+            if (dur > 0L) pos = Math.min(pos, dur);
+            float progress = dur > 0L
+                    ? Math.max(0f, Math.min(1f, (float) pos / (float) dur))
                     : 0f;
+
+            displayedMediaSource = MEDIA_SRC_BT_AUDIO;
+            displayedMediaPlaying = playing;
+            displayedMediaPackage = safeStr(btAudio.packageName);
+            activeMediaNotification = null;
+            updateCarLocalPlayingFlag(false);
+
             NativeBridge.nativeUpdateMedia(
                     btAudio.title,
                     btAudio.artist,
@@ -1980,59 +3632,125 @@ public final class SystemBridge {
                     playing,
                     progress,
                     pos,
-                    btAudio.durationMs);
-            resolveAlbumArtAsync(btAudio.packageName, btAudio.title, null, null);
+                    dur);
+            resolveAlbumArtAsync(btAudio.packageName, btAudio.title, null, null, null);
+            if (EditionConfig.IS_CAR_STEREO && !safeStr(btAudio.packageName).equals(lastMediaSourcePkg)) {
+                lastMediaSourcePkg = safeStr(btAudio.packageName);
+                refreshBluetoothAsync();
+            }
             listener.onSystemStateUpdated();
-            if (isResumed && playing && btAudio.durationMs > 0L) {
-                mainHandler.postDelayed(mediaProgressTicker, 1000L);
+            if (isResumed && playing && dur > 0L) {
+                mainHandler.postDelayed(mediaProgressTicker, MEDIA_TICK_INTERVAL_MS);
             }
             return;
         }
 
-        // Tier 3B: Legacy/OEM Broadcast metadata fallback (works even before Notification Access!)
-        if (!bcTitle.isEmpty()) {
-            boolean playing = bcPlaying || (audioManager != null && audioManager.isMusicActive());
+        if (chosen == MEDIA_SRC_BROADCAST && !bcTitle.isEmpty()) {
+            boolean playing = bcPlaying || sysAudioActive;
+            long dur = sanitizeDurationMs(bcDurationMs);
             long pos = Math.max(0L, bcPositionMs);
             if (playing && bcUpdateElapsedMs > 0L) {
                 pos += (SystemClock.elapsedRealtime() - bcUpdateElapsedMs);
             }
-            if (bcDurationMs > 0L) pos = Math.min(pos, bcDurationMs);
-            float progress = bcDurationMs > 0L
-                    ? Math.max(0f, Math.min(1f, (float) pos / (float) bcDurationMs))
+            if (dur > 0L) pos = Math.min(pos, dur);
+            float progress = dur > 0L
+                    ? Math.max(0f, Math.min(1f, (float) pos / (float) dur))
                     : 0f;
-            NativeBridge.nativeUpdateMedia(bcTitle, bcArtist, bcAlbum, bcPackage, playing, progress, pos, bcDurationMs);
-            resolveAlbumArtAsync(bcPackage, bcTitle, null, null);
+
+            displayedMediaSource = MEDIA_SRC_BROADCAST;
+            displayedMediaPlaying = playing;
+            displayedMediaPackage = safeStr(bcPackage);
+            activeMediaNotification = null;
+            updateCarLocalPlayingFlag(playing && !isOemBluetoothPackage(bcPackage));
+
+            NativeBridge.nativeUpdateMedia(bcTitle, bcArtist, bcAlbum, bcPackage, playing, progress, pos, dur);
+            resolveAlbumArtAsync(bcPackage, bcTitle, null, null, null);
             listener.onSystemStateUpdated();
-            if (isResumed && playing && bcDurationMs > 0L) {
-                mainHandler.postDelayed(mediaProgressTicker, 1000L);
+            if (isResumed && playing && dur > 0L) {
+                mainHandler.postDelayed(mediaProgressTicker, MEDIA_TICK_INTERVAL_MS);
             }
             return;
         }
 
+        if (chosen == MEDIA_SRC_RAW_AUDIO && sysAudioActive) {
+            CarNotificationListener.MediaNotificationInfo bgNotif =
+                    CarNotificationListener.findLikelyBackgroundAudioNotification(appCtx);
+            if (bgNotif != null) {
+                String pkg = safeStr(bgNotif.packageName);
+                String appLbl = getAppLabel(pkg);
+                String title = !bgNotif.title.isEmpty()
+                        ? bgNotif.title
+                        : (appLbl.isEmpty() ? "Audio / Video Playing" : appLbl);
+                String artist = !bgNotif.artist.isEmpty() ? bgNotif.artist : "Background Playback";
+                String album = !bgNotif.album.isEmpty()
+                        ? bgNotif.album
+                        : (!appLbl.equalsIgnoreCase(title) && !appLbl.equalsIgnoreCase(artist) ? appLbl : "");
+
+                displayedMediaSource = MEDIA_SRC_RAW_AUDIO;
+                displayedMediaPlaying = true;
+                displayedMediaPackage = pkg;
+                activeMediaNotification = bgNotif;
+                updateCarLocalPlayingFlag(!isOemBluetoothPackage(pkg));
+
+                NativeBridge.nativeUpdateMedia(title, artist, album, pkg, true, 0f, 0L, 0L);
+                resolveAlbumArtAsync(pkg, title, null, null, bgNotif.artwork);
+                listener.onSystemStateUpdated();
+                return;
+            }
+
+            boolean hasAccess = isNotificationAccessEnabled();
+            displayedMediaSource = MEDIA_SRC_RAW_AUDIO;
+            displayedMediaPlaying = true;
+            displayedMediaPackage = "";
+            activeMediaNotification = null;
+            updateCarLocalPlayingFlag(true);
+            currentArtKey = "";
+            currentArtIsReal = false;
+            currentArtRequestId++;
+            listener.onAlbumArtUpdated(null);
+
+            NativeBridge.nativeUpdateMedia(
+                    "Audio / Video Playing",
+                    hasAccess ? "Background media stream" : "Tap album art to enable Media Access",
+                    hasAccess ? "" : "Shows title & thumbnail for all apps",
+                    "",
+                    true,
+                    0f,
+                    0L,
+                    0L);
+            listener.onSystemStateUpdated();
+            return;
+        }
+
         // Idle / Permission guidance state
-        boolean musicActive = audioManager != null && audioManager.isMusicActive();
         boolean hasAccess = isNotificationAccessEnabled();
+        displayedMediaSource = MEDIA_SRC_NONE;
+        displayedMediaPlaying = false;
+        displayedMediaPackage = "";
+        activeMediaNotification = null;
+        updateCarLocalPlayingFlag(false);
         currentArtKey = "";
+        currentArtIsReal = false;
         currentArtRequestId++;
         listener.onAlbumArtUpdated(null);
 
         if (!hasAccess) {
             NativeBridge.nativeUpdateMedia(
-                    musicActive ? "Audio Playing" : "Enable Media Access",
-                    "Tap album art to allow song & cover",
-                    "Supports Spotify, YouTube, all apps",
+                    "Enable Media Access",
+                    "Tap album art to allow music & video",
+                    "Supports YouTube, Spotify, VLC, Chrome, all apps",
                     "",
-                    musicActive,
+                    false,
                     0f,
                     0L,
                     0L);
         } else {
             NativeBridge.nativeUpdateMedia(
-                    musicActive ? "Audio Playing" : "No Media Playing",
-                    musicActive ? "Active audio stream" : "Tap album art to open player",
+                    "No Media Playing",
+                    "Tap album art to open player",
                     "",
                     "",
-                    musicActive,
+                    false,
                     0f,
                     0L,
                     0L);
@@ -2041,65 +3759,90 @@ public final class SystemBridge {
     }
 
     private boolean pushProgressOnlyIfPlaying() {
-        MediaController mc = activeMediaController;
-        if (mc != null) {
+        if (displayedMediaSource == MEDIA_SRC_SESSION && activeMediaController != null) {
+            MediaController mc = activeMediaController;
             PlaybackState ps = mc.getPlaybackState();
             MediaMetadata meta = mc.getMetadata();
-            if (isStatePlaying(ps) && meta != null) {
-                long duration = Math.max(0L, meta.getLong(MediaMetadata.METADATA_KEY_DURATION));
+            if (isStateStrictlyPlaying(ps) && meta != null) {
+                long duration = sanitizeDurationMs(meta.getLong(MediaMetadata.METADATA_KEY_DURATION));
                 if (duration <= 0L) return false;
 
+                MediaDescription qDesc = findActiveQueueDescription(mc, ps);
                 String pkg = safeStr(mc.getPackageName());
                 String appLbl = getAppLabel(pkg);
-                String title = extractMetaTitle(meta);
-                String artist = extractMetaArtist(meta);
-                String album = extractMetaAlbum(meta);
+                String title = firstNonEmpty(
+                        extractMetaTitle(meta),
+                        qDesc != null ? charSeqToStr(qDesc.getTitle()) : "");
+                String artist = firstNonEmpty(
+                        extractMetaArtist(meta),
+                        qDesc != null ? charSeqToStr(qDesc.getSubtitle()) : "");
+                String album = firstNonEmpty(
+                        extractMetaAlbum(meta),
+                        qDesc != null ? charSeqToStr(qDesc.getDescription()) : "");
                 if (title.isEmpty()) title = appLbl.isEmpty() ? "Media Playing" : appLbl;
-                if (album.isEmpty() && !appLbl.isEmpty() && !appLbl.equalsIgnoreCase(title) && !appLbl.equalsIgnoreCase(artist)) {
+                if (album.isEmpty() && !appLbl.isEmpty()
+                        && !appLbl.equalsIgnoreCase(title) && !appLbl.equalsIgnoreCase(artist)) {
                     album = appLbl;
                 }
-                long livePosMs = computeLivePositionMs(ps, duration);
+                String trackKey = pkg + "|" + title + "|" + duration;
+                if (!trackKey.equals(currentMediaTrackKey)) {
+                    // Track changed while ticking -> run full media+artwork refresh immediately!
+                    pushCurrentMediaState();
+                    return false;
+                }
+                long livePosMs = computeLivePositionMs(ps, duration, trackKey);
                 float progress = Math.max(0f, Math.min(1f, (float) livePosMs / (float) duration));
                 NativeBridge.nativeUpdateMedia(title, artist, album, pkg, true, progress, livePosMs, duration);
                 listener.onSystemStateUpdated();
                 return true;
             }
         }
-        CarStereoBridge.BtAudioSnapshot btAudio = carStereoBridge.getBtAudioSnapshot();
-        if (btAudio.available && btAudio.playing && btAudio.durationMs > 0L) {
-            long pos = Math.max(0L, btAudio.positionMs);
-            if (btAudio.updateElapsedMs > 0L) {
-                pos += (SystemClock.elapsedRealtime() - btAudio.updateElapsedMs);
+        if (displayedMediaSource == MEDIA_SRC_BT_AUDIO) {
+            CarStereoBridge.BtAudioSnapshot btAudio = carStereoBridge.getBtAudioSnapshot();
+            long dur = sanitizeDurationMs(btAudio.durationMs);
+            if (btAudio.available && btAudio.playing && dur > 0L) {
+                long pos = Math.max(0L, btAudio.positionMs);
+                if (btAudio.updateElapsedMs > 0L) {
+                    pos += (SystemClock.elapsedRealtime() - btAudio.updateElapsedMs);
+                }
+                pos = Math.min(pos, dur);
+                float progress = Math.max(0f, Math.min(1f, (float) pos / (float) dur));
+                NativeBridge.nativeUpdateMedia(
+                        btAudio.title,
+                        btAudio.artist,
+                        btAudio.album,
+                        btAudio.packageName,
+                        true,
+                        progress,
+                        pos,
+                        dur);
+                listener.onSystemStateUpdated();
+                return true;
             }
-            pos = Math.min(pos, btAudio.durationMs);
-            float progress = Math.max(0f, Math.min(1f, (float) pos / (float) btAudio.durationMs));
-            NativeBridge.nativeUpdateMedia(
-                    btAudio.title,
-                    btAudio.artist,
-                    btAudio.album,
-                    btAudio.packageName,
-                    true,
-                    progress,
-                    pos,
-                    btAudio.durationMs);
-            listener.onSystemStateUpdated();
-            return true;
         }
-        if (!bcTitle.isEmpty() && bcPlaying && bcDurationMs > 0L) {
-            long pos = Math.max(0L, bcPositionMs);
-            if (bcUpdateElapsedMs > 0L) {
-                pos += (SystemClock.elapsedRealtime() - bcUpdateElapsedMs);
+        if (displayedMediaSource == MEDIA_SRC_BROADCAST) {
+            long dur = sanitizeDurationMs(bcDurationMs);
+            if (!bcTitle.isEmpty() && bcPlaying && dur > 0L) {
+                long pos = Math.max(0L, bcPositionMs);
+                if (bcUpdateElapsedMs > 0L) {
+                    pos += (SystemClock.elapsedRealtime() - bcUpdateElapsedMs);
+                }
+                pos = Math.min(pos, dur);
+                float progress = Math.max(0f, Math.min(1f, (float) pos / (float) dur));
+                NativeBridge.nativeUpdateMedia(bcTitle, bcArtist, bcAlbum, bcPackage, true, progress, pos, dur);
+                listener.onSystemStateUpdated();
+                return true;
             }
-            pos = Math.min(pos, bcDurationMs);
-            float progress = Math.max(0f, Math.min(1f, (float) pos / (float) bcDurationMs));
-            NativeBridge.nativeUpdateMedia(bcTitle, bcArtist, bcAlbum, bcPackage, true, progress, pos, bcDurationMs);
-            listener.onSystemStateUpdated();
-            return true;
         }
         return false;
     }
 
-    private void resolveAlbumArtAsync(final String pkg, final String title, MediaMetadata meta, final Bitmap notifArt) {
+    private void resolveAlbumArtAsync(
+            final String pkg,
+            final String title,
+            MediaMetadata meta,
+            MediaDescription queueDesc,
+            final Bitmap notifArt) {
         Bitmap directBmp = null;
         String artUri = "";
         if (meta != null) {
@@ -2111,12 +3854,27 @@ public final class SystemBridge {
                     meta.getString(MediaMetadata.METADATA_KEY_ART_URI),
                     meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI));
         }
+        if (directBmp == null && queueDesc != null) {
+            directBmp = queueDesc.getIconBitmap();
+        }
+        if (artUri.isEmpty() && queueDesc != null && queueDesc.getIconUri() != null) {
+            artUri = safeStr(queueDesc.getIconUri().toString());
+        }
 
         final String key = safeStr(pkg) + "|" + safeStr(title) + "|" + artUri;
+        final String trackIdentity = safeStr(pkg) + "|" + safeStr(title);
+        if (!trackIdentity.equals(currentArtRetryKey)) {
+            currentArtRetryKey = trackIdentity;
+            currentArtRetryCount = 0;
+            mainHandler.removeCallbacks(artRetryRunnable);
+        }
+
         if (directBmp != null && !directBmp.isRecycled()) {
             Bitmap sq = cropSquareBitmap(directBmp, 320);
             if (sq != null) {
                 currentArtKey = key;
+                currentArtIsReal = true;
+                mainHandler.removeCallbacks(artRetryRunnable);
                 albumArtCache.put(key, sq);
                 listener.onAlbumArtUpdated(sq);
                 return;
@@ -2126,21 +3884,15 @@ public final class SystemBridge {
         Bitmap cached = albumArtCache.get(key);
         if (cached != null && !cached.isRecycled()) {
             currentArtKey = key;
+            currentArtIsReal = true;
+            mainHandler.removeCallbacks(artRetryRunnable);
             listener.onAlbumArtUpdated(cached);
             return;
         }
 
-        if (notifArt != null && !notifArt.isRecycled() && artUri.isEmpty()) {
-            Bitmap sq = cropSquareBitmap(notifArt, 320);
-            if (sq != null) {
-                currentArtKey = key;
-                albumArtCache.put(key, sq);
-                listener.onAlbumArtUpdated(sq);
-                return;
-            }
-        }
-
-        if (key.equals(currentArtKey)) {
+        // Only short-circuit when real cover art / thumbnail is already displayed for this key;
+        // if artwork was missing/fallback, allow subsequent notification/metadata updates to retry!
+        if (key.equals(currentArtKey) && currentArtIsReal) {
             return;
         }
         currentArtKey = key;
@@ -2149,49 +3901,104 @@ public final class SystemBridge {
 
         bgExec.execute(() -> {
             Bitmap loaded = null;
+            boolean isReal = false;
             if (!finalArtUri.isEmpty()) {
                 loaded = loadArtworkFromUri(finalArtUri, 320);
+                if (loaded != null) isReal = true;
+            }
+            if (loaded == null && pkg != null && !pkg.isEmpty()) {
+                // Title-matched notification artwork avoids latching onto the previous song's cover!
+                Bitmap nArt = CarNotificationListener.findNotificationArtwork(appCtx, pkg, title);
+                if (nArt != null && !nArt.isRecycled()) {
+                    loaded = cropSquareBitmap(nArt, 320);
+                    if (loaded != null) isReal = true;
+                }
             }
             if (loaded == null && notifArt != null && !notifArt.isRecycled()) {
                 loaded = cropSquareBitmap(notifArt, 320);
+                if (loaded != null) isReal = true;
             }
             if (loaded == null && pkg != null && !pkg.isEmpty()) {
-                Bitmap nArt = CarNotificationListener.findNotificationArtwork(appCtx, pkg);
-                if (nArt != null && !nArt.isRecycled()) {
-                    loaded = cropSquareBitmap(nArt, 320);
-                }
+                // Clean app-icon fallback while real streaming art is still loading
+                loaded = renderFallbackAppIconArt(pkg, 320);
+                isReal = false;
             }
             final Bitmap finalBmp = loaded;
+            final boolean finalIsReal = isReal;
             mainHandler.post(() -> {
                 if (reqId != currentArtRequestId) return;
+                currentArtIsReal = finalIsReal;
                 if (finalBmp != null && !finalBmp.isRecycled()) {
-                    albumArtCache.put(key, finalBmp);
+                    if (finalIsReal) {
+                        albumArtCache.put(key, finalBmp);
+                        mainHandler.removeCallbacks(artRetryRunnable);
+                    }
                     listener.onAlbumArtUpdated(finalBmp);
                 } else {
                     listener.onAlbumArtUpdated(null);
                 }
+                // Streaming apps (Spotify, YouTube Music, Apple Music, JOOX, Chrome) frequently populate
+                // MediaMetadata artwork / notification cover 300-2000ms AFTER track title changes!
+                // Schedule up to 2 lightweight retries so real album art ALWAYS lands reliably.
+                if (!finalIsReal && isResumed && !displayBlackout
+                        && trackIdentity.equals(currentArtRetryKey) && currentArtRetryCount < 2) {
+                    currentArtRetryCount++;
+                    long delayMs = (currentArtRetryCount == 1) ? 900L : 2_200L;
+                    mainHandler.removeCallbacks(artRetryRunnable);
+                    mainHandler.postDelayed(artRetryRunnable, delayMs);
+                }
             });
         });
+    }
+
+    private Bitmap renderFallbackAppIconArt(String pkg, int sizePx) {
+        if (pkg == null || pkg.isEmpty()) return null;
+        try {
+            PackageManager pm = appCtx.getPackageManager();
+            Drawable d = pm.getApplicationIcon(pkg);
+            if (d == null) return null;
+            Bitmap out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(out);
+            c.drawColor(0xFF0E1622);
+            int pad = Math.round(sizePx * 0.22f);
+            d.setBounds(pad, pad, sizePx - pad, sizePx - pad);
+            d.draw(c);
+            return out;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private Bitmap loadArtworkFromUri(String uriStr, int targetSize) {
         if (uriStr == null || uriStr.isEmpty()) return null;
         try {
             if (uriStr.startsWith("http://") || uriStr.startsWith("https://")) {
-                HttpURLConnection conn = null;
-                try {
-                    conn = (HttpURLConnection) new URL(uriStr).openConnection();
-                    conn.setConnectTimeout(4500);
-                    conn.setReadTimeout(4500);
-                    conn.setInstanceFollowRedirects(true);
-                    if (conn.getResponseCode() == 200) {
-                        try (InputStream is = conn.getInputStream()) {
-                            Bitmap raw = BitmapFactory.decodeStream(is);
-                            return cropSquareBitmap(raw, targetSize);
-                        }
+                // Manual cross-scheme redirect follower (Java HttpURLConnection drops http <-> https redirects!)
+                // + legacy Android 7.1-9 TLS fallback + 1 quick retry on transient car 4G jitter.
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    Bitmap bmp = downloadHttpArtworkFollowingRedirects(uriStr, targetSize);
+                    if (bmp != null) return bmp;
+                    if (attempt == 0) {
+                        SystemClock.sleep(450L);
                     }
-                } finally {
-                    if (conn != null) conn.disconnect();
+                }
+                return null;
+            } else if (uriStr.startsWith("/") || uriStr.startsWith("file://")) {
+                String path = uriStr.startsWith("file://") ? Uri.parse(uriStr).getPath() : uriStr;
+                if (path == null || path.isEmpty()) return null;
+                File file = new File(path);
+                if (!file.isFile() || !file.canRead()) return null;
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                try (InputStream is = new FileInputStream(file)) {
+                    BitmapFactory.decodeStream(is, null, bounds);
+                }
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, targetSize);
+                try (InputStream is = new FileInputStream(file)) {
+                    Bitmap raw = BitmapFactory.decodeStream(is, null, opts);
+                    return cropSquareBitmap(raw, targetSize);
                 }
             } else {
                 Uri uri = Uri.parse(uriStr);
@@ -2202,12 +4009,8 @@ public final class SystemBridge {
                     BitmapFactory.decodeStream(is, null, bounds);
                 }
                 if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
-                int sample = 1;
-                while ((bounds.outWidth / (sample * 2)) >= targetSize && (bounds.outHeight / (sample * 2)) >= targetSize) {
-                    sample *= 2;
-                }
                 BitmapFactory.Options opts = new BitmapFactory.Options();
-                opts.inSampleSize = sample;
+                opts.inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, targetSize);
                 try (InputStream is = appCtx.getContentResolver().openInputStream(uri)) {
                     if (is == null) return null;
                     Bitmap raw = BitmapFactory.decodeStream(is, null, opts);
@@ -2216,6 +4019,105 @@ public final class SystemBridge {
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    private Bitmap downloadHttpArtworkFollowingRedirects(String initialUrl, int targetSize) {
+        String currentUrl = initialUrl;
+        for (int hop = 0; hop < 4; hop++) {
+            HttpURLConnection conn = null;
+            try {
+                conn = openArtworkHttpWithTlsFallback(currentUrl);
+                if (conn == null) return null;
+                int code = conn.getResponseCode();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_SEE_OTHER
+                        || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.trim().isEmpty()) return null;
+                    currentUrl = new URL(new URL(currentUrl), loc.trim()).toString();
+                    continue;
+                }
+                if (code == HttpURLConnection.HTTP_OK) {
+                    try (InputStream is = conn.getInputStream()) {
+                        byte[] bytes = readBoundedBytes(is, 4 * 1024 * 1024);
+                        if (bytes != null && bytes.length > 0) {
+                            return decodeSampledSquareBytes(bytes, targetSize);
+                        }
+                    }
+                }
+                return null;
+            } catch (Throwable ignored) {
+                return null;
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return null;
+    }
+
+    private HttpURLConnection openArtworkHttpWithTlsFallback(String urlStr) throws IOException {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(5500);
+            conn.setReadTimeout(5500);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36");
+            conn.setRequestProperty("Accept", "image/*");
+            conn.getResponseCode();
+            return conn;
+        } catch (IOException ioEx) {
+            if (!isTlsFailure(ioEx) || !urlStr.startsWith("https://")) {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+                throw ioEx;
+            }
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
+            HttpURLConnection httpConn = (HttpURLConnection) new URL("http://" + urlStr.substring(8)).openConnection();
+            httpConn.setConnectTimeout(5500);
+            httpConn.setReadTimeout(5500);
+            httpConn.setInstanceFollowRedirects(false);
+            httpConn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36");
+            httpConn.setRequestProperty("Accept", "image/*");
+            httpConn.getResponseCode();
+            return httpConn;
+        }
+    }
+
+    private static byte[] readBoundedBytes(InputStream is, int maxBytes) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(16384);
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = is.read(buf)) > 0) {
+            total += n;
+            if (total > maxBytes) return null;
+            bos.write(buf, 0, n);
+        }
+        return bos.toByteArray();
+    }
+
+    private static Bitmap decodeSampledSquareBytes(byte[] bytes, int targetSize) {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, targetSize);
+        Bitmap raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+        return cropSquareBitmap(raw, targetSize);
+    }
+
+    private static int computeSampleSize(int w, int h, int targetSize) {
+        int sample = 1;
+        while ((w / (sample * 2)) >= targetSize && (h / (sample * 2)) >= targetSize) {
+            sample *= 2;
+        }
+        return sample;
     }
 
     private static Bitmap cropSquareBitmap(Bitmap src, int sizePx) {
@@ -2240,22 +4142,105 @@ public final class SystemBridge {
     private static boolean isStatePlaying(PlaybackState ps) {
         if (ps == null) return false;
         int st = ps.getState();
-        return st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING;
+        return st == PlaybackState.STATE_PLAYING
+                || st == PlaybackState.STATE_BUFFERING
+                || st == PlaybackState.STATE_CONNECTING
+                || st == PlaybackState.STATE_FAST_FORWARDING
+                || st == PlaybackState.STATE_REWINDING
+                || st == PlaybackState.STATE_SKIPPING_TO_NEXT
+                || st == PlaybackState.STATE_SKIPPING_TO_PREVIOUS
+                || st == PlaybackState.STATE_SKIPPING_TO_QUEUE_ITEM;
     }
 
-    private static long computeLivePositionMs(PlaybackState ps, long duration) {
+    private static boolean isStateStrictlyPlaying(PlaybackState ps) {
+        return ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
+    }
+
+    private static long sanitizeDurationMs(long rawDurationMs) {
+        if (rawDurationMs <= 0L || rawDurationMs > MAX_VALID_MEDIA_DURATION_MS) return 0L;
+        return rawDurationMs;
+    }
+
+    private static MediaDescription findActiveQueueDescription(MediaController mc, PlaybackState ps) {
+        if (mc == null || ps == null) return null;
+        long activeId = ps.getActiveQueueItemId();
+        if (activeId == MediaSession.QueueItem.UNKNOWN_ID) return null;
+        try {
+            List<MediaSession.QueueItem> q = mc.getQueue();
+            if (q == null || q.isEmpty()) return null;
+            for (int i = 0; i < q.size(); i++) {
+                MediaSession.QueueItem item = q.get(i);
+                if (item != null && item.getQueueId() == activeId) {
+                    return item.getDescription();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static String charSeqToStr(CharSequence cs) {
+        return cs == null ? "" : cs.toString().trim();
+    }
+
+    private long computeLivePositionMs(PlaybackState ps, long duration, String trackKey) {
         if (ps == null) return 0L;
-        long pos = Math.max(0L, ps.getPosition());
-        if (ps.getState() == PlaybackState.STATE_PLAYING && ps.getLastPositionUpdateTime() > 0L) {
-            long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - ps.getLastPositionUpdateTime());
-            float speed = ps.getPlaybackSpeed();
-            if (speed <= 0f) speed = 1f;
+        long nowMono = SystemClock.elapsedRealtime();
+        long lastUpdate = ps.getLastPositionUpdateTime();
+        float speed = ps.getPlaybackSpeed();
+        if (speed <= 0f) speed = 1f;
+        boolean strictlyPlaying = (ps.getState() == PlaybackState.STATE_PLAYING);
+
+        // 1. User Seek Grace Window: while streaming app buffers after seekTo(target) and hasn't emitted
+        //    a fresh PlaybackState yet (lastUpdate < lastSeekElapsedMs), keep scrub bar locked accurately
+        //    on user's target instead of snapping back to stale pre-seek position!
+        if (lastSeekTargetMs >= 0L
+                && trackKey != null && trackKey.equals(lastSeekTrackKey)
+                && (nowMono - lastSeekElapsedMs) < SEEK_GRACE_WINDOW_MS) {
+            if (lastUpdate <= 0L || lastUpdate < lastSeekElapsedMs) {
+                long est = lastSeekTargetMs;
+                if (strictlyPlaying) {
+                    est += Math.round(Math.max(0L, nowMono - lastSeekElapsedMs) * speed);
+                }
+                if (duration > 0L) est = Math.min(est, duration);
+                return Math.max(0L, est);
+            } else {
+                // App acknowledged seek with a fresh PlaybackState!
+                lastSeekTargetMs = -1L;
+            }
+        }
+
+        // 2. Stale-Previous-Track Guard: Spotify / YouTube Music / JOOX / Chrome often advance to Track 2
+        //    via onMetadataChanged WITHOUT updating PlaybackState (leaving lastUpdate from Track 1 minutes ago!).
+        //    Detect stale timestamp and extrapolate cleanly from Track 2's start instead of sticking at duration!
+        if (currentTrackStartElapsedMs > 0L
+                && trackKey != null && trackKey.equals(currentMediaTrackKey)
+                && lastUpdate > 0L
+                && lastUpdate < (currentTrackStartElapsedMs - 1_500L)) {
+            long est = strictlyPlaying
+                    ? Math.round(Math.max(0L, nowMono - currentTrackStartElapsedMs) * speed)
+                    : 0L;
+            if (duration > 0L) est = Math.min(est, duration);
+            return Math.max(0L, est);
+        }
+
+        long rawPos = ps.getPosition();
+        if (rawPos == PlaybackState.PLAYBACK_POSITION_UNKNOWN || rawPos < 0L) {
+            long est = (strictlyPlaying && currentTrackStartElapsedMs > 0L)
+                    ? Math.round(Math.max(0L, nowMono - currentTrackStartElapsedMs) * speed)
+                    : 0L;
+            if (duration > 0L) est = Math.min(est, duration);
+            return Math.max(0L, est);
+        }
+
+        long pos = rawPos;
+        if (strictlyPlaying && lastUpdate > 0L) {
+            long elapsed = Math.max(0L, nowMono - lastUpdate);
             pos += Math.round(elapsed * speed);
         }
         if (duration > 0L) {
             pos = Math.min(pos, duration);
         }
-        return pos;
+        return Math.max(0L, pos);
     }
 
     private static String extractMetaTitle(MediaMetadata meta) {
@@ -2270,7 +4255,8 @@ public final class SystemBridge {
                 meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
                 meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE),
                 meta.getString(MediaMetadata.METADATA_KEY_AUTHOR),
-                meta.getString(MediaMetadata.METADATA_KEY_WRITER));
+                meta.getString(MediaMetadata.METADATA_KEY_WRITER),
+                meta.getString(MediaMetadata.METADATA_KEY_COMPOSER));
     }
 
     private static String extractMetaAlbum(MediaMetadata meta) {
@@ -2315,19 +4301,49 @@ public final class SystemBridge {
         return "";
     }
 
+    private void dispatchSystemMediaKey(int action) {
+        if (audioManager == null) return;
+        int keyCode = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
+        if (action == NativeBridge.ACTION_MEDIA_PREV) keyCode = KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+        else if (action == NativeBridge.ACTION_MEDIA_NEXT) keyCode = KeyEvent.KEYCODE_MEDIA_NEXT;
+        long now = SystemClock.uptimeMillis();
+        audioManager.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
+        audioManager.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0));
+    }
+
+    private boolean sendPendingIntentSafe(PendingIntent pi, boolean allowActivityStart) {
+        if (pi == null) return false;
+        try {
+            if (allowActivityStart && Build.VERSION.SDK_INT >= 34) {
+                return Api34PendingIntentHelper.sendWithActivityStart(appCtx, pi);
+            }
+            pi.send();
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public void mediaSeekTo(long positionMs) {
         long target = Math.max(0L, positionMs);
-        if (activeMediaController != null) {
+        if (displayedMediaSource == MEDIA_SRC_SESSION && activeMediaController != null) {
             try {
+                lastSeekTrackKey = currentMediaTrackKey;
+                lastSeekTargetMs = target;
+                lastSeekElapsedMs = SystemClock.elapsedRealtime();
+
                 MediaController.TransportControls tc = activeMediaController.getTransportControls();
                 tc.seekTo(target);
                 PlaybackState ps = activeMediaController.getPlaybackState();
-                // If track had ended/stopped and user seeks back to replay, resume playback automatically
+                // If track/video had ended/stopped and user seeks back to replay, resume playback automatically
                 if (ps != null && (ps.getState() == PlaybackState.STATE_STOPPED
                         || ps.getState() == PlaybackState.STATE_NONE)) {
                     tc.play();
                 }
-                mainHandler.postDelayed(this::pushCurrentMediaState, 220);
+                // Immediate optimistic UI update + delayed syncs after streaming app settles seek buffer
+                pushCurrentMediaState();
+                mainHandler.postDelayed(this::pushCurrentMediaState, 650);
+                mainHandler.postDelayed(this::pushCurrentMediaState, 1600);
                 return;
             } catch (Throwable ignored) {}
         }
@@ -2337,80 +4353,175 @@ public final class SystemBridge {
         pushCurrentMediaState();
     }
 
-    public void mediaControl(int action) {
-        boolean mcPlaying = activeMediaController != null
-                && isStatePlaying(activeMediaController.getPlaybackState());
-        boolean btAvailable = carStereoBridge.isBtAudioAvailable();
+    private boolean controlActiveMediaController(
+            MediaController mc,
+            CarNotificationListener.MediaNotificationInfo notif,
+            int action) {
+        if (mc == null) return false;
+        try {
+            MediaController.TransportControls tc = mc.getTransportControls();
+            PlaybackState ps = mc.getPlaybackState();
+            MediaMetadata meta = mc.getMetadata();
+            long actions = ps != null ? ps.getActions() : 0L;
+            long dur = sanitizeDurationMs(meta != null ? meta.getLong(MediaMetadata.METADATA_KEY_DURATION) : 0L);
+            long livePos = computeLivePositionMs(ps, dur, currentMediaTrackKey);
 
-        // 1. Actively playing local MediaSession (Spotify / YouTube Music / etc.) always gets control first
-        if (mcPlaying) {
-            try {
-                MediaController.TransportControls tc = activeMediaController.getTransportControls();
-                if (action == NativeBridge.ACTION_MEDIA_PREV) {
-                    tc.skipToPrevious();
-                    return;
-                } else if (action == NativeBridge.ACTION_MEDIA_NEXT) {
-                    tc.skipToNext();
-                    return;
-                } else if (action == NativeBridge.ACTION_MEDIA_PLAY_PAUSE) {
-                    tc.pause();
-                    return;
+            if (action == NativeBridge.ACTION_MEDIA_PLAY_PAUSE) {
+                boolean playing = isControllerEffectivelyPlaying(mc, notif, isSystemMediaAudioActive());
+                if (playing) {
+                    if (actions == 0L || (actions & PlaybackState.ACTION_PAUSE) != 0L) {
+                        tc.pause();
+                    } else if ((actions & PlaybackState.ACTION_PLAY_PAUSE) != 0L) {
+                        long now = SystemClock.uptimeMillis();
+                        mc.dispatchMediaButtonEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0));
+                        mc.dispatchMediaButtonEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0));
+                    } else if ((actions & PlaybackState.ACTION_STOP) != 0L) {
+                        tc.stop();
+                    } else if (notif != null && sendPendingIntentSafe(
+                            notif.pauseIntent != null ? notif.pauseIntent : notif.playPauseIntent, false)) {
+                        return true;
+                    } else {
+                        tc.pause();
+                    }
+                } else {
+                    if (actions == 0L || (actions & PlaybackState.ACTION_PLAY) != 0L) {
+                        tc.play();
+                    } else if ((actions & PlaybackState.ACTION_PLAY_PAUSE) != 0L) {
+                        long now = SystemClock.uptimeMillis();
+                        mc.dispatchMediaButtonEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0));
+                        mc.dispatchMediaButtonEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, 0));
+                    } else if (notif != null && sendPendingIntentSafe(
+                            notif.playIntent != null ? notif.playIntent : notif.playPauseIntent, false)) {
+                        return true;
+                    } else {
+                        tc.play();
+                    }
                 }
-            } catch (Throwable ignored) {}
+                return true;
+            }
+
+            if (action == NativeBridge.ACTION_MEDIA_PREV) {
+                if (actions != 0L && (actions & PlaybackState.ACTION_SKIP_TO_PREVIOUS) == 0L) {
+                    if ((actions & PlaybackState.ACTION_REWIND) != 0L) {
+                        tc.rewind();
+                        return true;
+                    }
+                    if ((actions & PlaybackState.ACTION_SEEK_TO) != 0L && dur > 0L) {
+                        tc.seekTo(Math.max(0L, livePos - 10_000L));
+                        return true;
+                    }
+                    if (notif != null && sendPendingIntentSafe(notif.prevIntent, false)) {
+                        return true;
+                    }
+                }
+                tc.skipToPrevious();
+                return true;
+            }
+
+            if (action == NativeBridge.ACTION_MEDIA_NEXT) {
+                if (actions != 0L && (actions & PlaybackState.ACTION_SKIP_TO_NEXT) == 0L) {
+                    if ((actions & PlaybackState.ACTION_FAST_FORWARD) != 0L) {
+                        tc.fastForward();
+                        return true;
+                    }
+                    if ((actions & PlaybackState.ACTION_SEEK_TO) != 0L && dur > 0L) {
+                        tc.seekTo(Math.min(dur, livePos + 10_000L));
+                        return true;
+                    }
+                    if (notif != null && sendPendingIntentSafe(notif.nextIntent, false)) {
+                        return true;
+                    }
+                }
+                tc.skipToNext();
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    public void mediaControl(int action) {
+        if (action == NativeBridge.ACTION_MEDIA_PLAY_PAUSE) {
+            callAudioRecovery.ensureAudioPathHealthyBeforePlay(phoneLinkFgFlag);
         }
 
-        // 2. Native Car Stereo Bluetooth Audio (NWD BTFeature Binder / A2DP Sink / OEM BT Music)
-        if (btAvailable) {
+        // 1. Displayed MediaSession (covers ALL active & recently-paused music & video apps:
+        //    YouTube, ReVanced, SmartTube, NewPipe, Chrome, Brave, Firefox, VLC, MX Player,
+        //    Netflix, Bilibili, Twitch, TikTok, Spotify, Apple Music, JOOX, Poweramp, etc.)
+        if (displayedMediaSource == MEDIA_SRC_SESSION && activeMediaController != null) {
+            if (controlActiveMediaController(activeMediaController, activeMediaNotification, action)) {
+                mainHandler.postDelayed(this::pushCurrentMediaState, 320);
+                return;
+            }
+        }
+
+        // 2. Notification-only background video / music player (PendingIntent action buttons!)
+        if (displayedMediaSource == MEDIA_SRC_NOTIFICATION && activeMediaNotification != null) {
+            PendingIntent target = null;
+            if (action == NativeBridge.ACTION_MEDIA_PLAY_PAUSE) {
+                target = displayedMediaPlaying
+                        ? (activeMediaNotification.pauseIntent != null
+                                ? activeMediaNotification.pauseIntent : activeMediaNotification.playPauseIntent)
+                        : (activeMediaNotification.playIntent != null
+                                ? activeMediaNotification.playIntent : activeMediaNotification.playPauseIntent);
+            } else if (action == NativeBridge.ACTION_MEDIA_PREV) {
+                target = activeMediaNotification.prevIntent;
+            } else if (action == NativeBridge.ACTION_MEDIA_NEXT) {
+                target = activeMediaNotification.nextIntent;
+            }
+            if (sendPendingIntentSafe(target, false)) {
+                mainHandler.postDelayed(this::refreshMediaController, 320);
+                return;
+            }
+            dispatchSystemMediaKey(action);
+            mainHandler.postDelayed(this::refreshMediaController, 320);
+            return;
+        }
+
+        // 3. Native Car Stereo Bluetooth Audio (when BT Audio is the displayed source OR idle with BT ready)
+        boolean btAvailable = carStereoBridge.isBtAudioAvailable();
+        if (displayedMediaSource == MEDIA_SRC_BT_AUDIO
+                || (displayedMediaSource == MEDIA_SRC_NONE && btAvailable)) {
             if (carStereoBridge.controlBluetoothAudio(action)) {
                 return;
             }
-            if (audioManager != null) {
-                int keyCode = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
-                if (action == NativeBridge.ACTION_MEDIA_PREV) keyCode = KeyEvent.KEYCODE_MEDIA_PREVIOUS;
-                else if (action == NativeBridge.ACTION_MEDIA_NEXT) keyCode = KeyEvent.KEYCODE_MEDIA_NEXT;
-                long now = SystemClock.uptimeMillis();
-                audioManager.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
-                audioManager.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0));
-            }
+            dispatchSystemMediaKey(action);
             mainHandler.postDelayed(this::refreshMediaController, 300);
             return;
         }
 
-        // 3. Paused local MediaSession
-        if (activeMediaController != null) {
-            try {
-                MediaController.TransportControls tc = activeMediaController.getTransportControls();
-                if (action == NativeBridge.ACTION_MEDIA_PREV) {
-                    tc.skipToPrevious();
-                    return;
-                } else if (action == NativeBridge.ACTION_MEDIA_NEXT) {
-                    tc.skipToNext();
-                    return;
-                } else if (action == NativeBridge.ACTION_MEDIA_PLAY_PAUSE) {
-                    tc.play();
-                    return;
-                }
-            } catch (Throwable ignored) {}
+        // 4. Active Broadcast / Raw background audio/video stream (dispatch universal Android media keys
+        //    so background video/browser/radio players receive control without BT Audio hijacking!)
+        if (displayedMediaSource == MEDIA_SRC_BROADCAST || displayedMediaSource == MEDIA_SRC_RAW_AUDIO) {
+            dispatchSystemMediaKey(action);
+            mainHandler.postDelayed(this::refreshMediaController, 300);
+            return;
         }
 
-        // 4. Fallback: OEM BT Music control + universal Android media key dispatch; if still idle on Play,
-        //    open the head unit's Bluetooth Audio app so the user can connect/start Bluetooth music immediately.
+        // 5. Idle fallback: paused controller (if any), then OEM + universal Android media key dispatch;
+        //    if completely idle on Play, open dedicated standalone BT Music app on Car Stereo.
+        if (activeMediaController != null
+                && controlActiveMediaController(activeMediaController, activeMediaNotification, action)) {
+            mainHandler.postDelayed(this::pushCurrentMediaState, 320);
+            return;
+        }
+
         carStereoBridge.sendOemMediaControl(action);
-        if (audioManager != null) {
-            int keyCode = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
-            if (action == NativeBridge.ACTION_MEDIA_PREV) keyCode = KeyEvent.KEYCODE_MEDIA_PREVIOUS;
-            else if (action == NativeBridge.ACTION_MEDIA_NEXT) keyCode = KeyEvent.KEYCODE_MEDIA_NEXT;
+        dispatchSystemMediaKey(action);
 
-            long now = SystemClock.uptimeMillis();
-            audioManager.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
-            audioManager.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0));
-        }
-
-        if (action == NativeBridge.ACTION_MEDIA_PLAY_PAUSE
-                && (audioManager == null || !audioManager.isMusicActive())) {
+        if (action == NativeBridge.ACTION_MEDIA_PLAY_PAUSE && !isSystemMediaAudioActive()) {
             String btMusicPkg = carStereoBridge.getActiveBtMusicPackage();
-            if (btMusicPkg != null && !btMusicPkg.isEmpty()) {
-                launchPackage(btMusicPkg);
+            String btPhonePkg = carStereoBridge.getActiveBtPhonePackage();
+            // ONLY auto-launch a dedicated standalone BT Music APK on idle Play press;
+            // NEVER launch a unified BT Phone/Dialer or blacklisted 3D Car/Assistant app!
+            if (btMusicPkg != null && !btMusicPkg.isEmpty()
+                    && !btMusicPkg.equals(btPhonePkg)
+                    && !isBlacklistedNonBtApp(btMusicPkg, getAppLabel(btMusicPkg))) {
+                String lp = btMusicPkg.toLowerCase(Locale.US);
+                if (lp.contains("btmusic") || lp.contains("bt.music") || lp.contains("bt_music")
+                        || lp.contains("btaudio") || lp.contains("bt_audio") || lp.contains("btav")
+                        || lp.contains("bluetoothmusic") || lp.contains("a2dp")) {
+                    launchPackage(btMusicPkg);
+                }
             }
         }
 
@@ -2419,7 +4530,38 @@ public final class SystemBridge {
 
     public void openMediaApp(String pkg) {
         clearAccWakeGuard();
-        if (pkg != null && !pkg.isEmpty() && launchPackage(pkg)) return;
+        String targetPkg = safeStr(pkg);
+
+        // 1. Prefer MediaController.getSessionActivity() to jump straight back to the exact playing
+        //    video / Chrome tab / podcast / player screen (supports Android 14+ BAL opt-in!).
+        if (activeMediaController != null) {
+            String mcPkg = safeStr(activeMediaController.getPackageName());
+            if (targetPkg.isEmpty() || targetPkg.equals(mcPkg)) {
+                try {
+                    if (sendPendingIntentSafe(activeMediaController.getSessionActivity(), true)) {
+                        return;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
+        // 2. Prefer active Notification.contentIntent (opens exact background video / browser tab)
+        if (activeMediaNotification != null && activeMediaNotification.contentIntent != null
+                && (targetPkg.isEmpty() || targetPkg.equals(activeMediaNotification.packageName))) {
+            if (sendPendingIntentSafe(activeMediaNotification.contentIntent, true)) {
+                return;
+            }
+        }
+        if (!targetPkg.isEmpty()) {
+            CarNotificationListener.MediaNotificationInfo ni =
+                    CarNotificationListener.findMediaNotificationForPackage(appCtx, targetPkg);
+            if (ni != null && sendPendingIntentSafe(ni.contentIntent, true)) {
+                return;
+            }
+        }
+
+        // 3. Direct package launch
+        if (!targetPkg.isEmpty() && launchPackage(targetPkg)) return;
         if (activeMediaController != null) {
             String activePkg = safeStr(activeMediaController.getPackageName());
             if (!activePkg.isEmpty() && launchPackage(activePkg)) return;
@@ -2429,7 +4571,7 @@ public final class SystemBridge {
                 && launchPackage(btMusicPkg)) {
             return;
         }
-        if ((pkg == null || pkg.isEmpty()) && !isNotificationAccessEnabled()) {
+        if (targetPkg.isEmpty() && !isNotificationAccessEnabled()) {
             openNotificationAccessSettings();
             return;
         }
@@ -2439,6 +4581,82 @@ public final class SystemBridge {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             appCtx.startActivity(i);
         } catch (Throwable ignored) {}
+    }
+
+    /** Isolated API 26+ AudioPlaybackCallback helper (never class-loaded on Android 7.1 / API 25). */
+    private static final class Api26MediaPlaybackHelper {
+        interface Consumer {
+            void onMediaAudioActiveChanged(boolean active);
+        }
+
+        static Object register(AudioManager am, Handler handler, final Consumer consumer) {
+            if (Build.VERSION.SDK_INT < 26 || am == null) return null;
+            AudioManager.AudioPlaybackCallback cb = new AudioManager.AudioPlaybackCallback() {
+                @Override
+                public void onPlaybackConfigChanged(List<AudioPlaybackConfiguration> configs) {
+                    consumer.onMediaAudioActiveChanged(hasActiveMediaOrVideoStream(configs));
+                }
+            };
+            am.registerAudioPlaybackCallback(cb, handler);
+            try {
+                consumer.onMediaAudioActiveChanged(hasActiveMediaOrVideoStream(am.getActivePlaybackConfigurations()));
+            } catch (Throwable ignored) {}
+            return cb;
+        }
+
+        static void unregister(AudioManager am, Object token) {
+            if (Build.VERSION.SDK_INT < 26 || am == null || !(token instanceof AudioManager.AudioPlaybackCallback)) {
+                return;
+            }
+            am.unregisterAudioPlaybackCallback((AudioManager.AudioPlaybackCallback) token);
+        }
+
+        private static boolean hasActiveMediaOrVideoStream(List<AudioPlaybackConfiguration> configs) {
+            if (configs == null || configs.isEmpty()) return false;
+            for (int i = 0; i < configs.size(); i++) {
+                AudioPlaybackConfiguration cfg = configs.get(i);
+                if (cfg == null) continue;
+                AudioAttributes attr = cfg.getAudioAttributes();
+                if (attr == null) continue;
+                int usage = attr.getUsage();
+                if (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION
+                        || usage == AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
+                        || usage == AudioAttributes.USAGE_NOTIFICATION
+                        || usage == AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+                        || usage == AudioAttributes.USAGE_NOTIFICATION_EVENT
+                        || usage == AudioAttributes.USAGE_ALARM
+                        || usage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+                        || usage == AudioAttributes.USAGE_ASSISTANCE_SONIFICATION) {
+                    continue;
+                }
+                int content = attr.getContentType();
+                if (usage == AudioAttributes.USAGE_MEDIA
+                        || usage == AudioAttributes.USAGE_GAME
+                        || usage == AudioAttributes.USAGE_UNKNOWN
+                        || content == AudioAttributes.CONTENT_TYPE_MUSIC
+                        || content == AudioAttributes.CONTENT_TYPE_MOVIE
+                        || content == AudioAttributes.CONTENT_TYPE_SPEECH) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /** Isolated API 34+ PendingIntent BAL helper (never class-loaded on Android 7.1-13). */
+    private static final class Api34PendingIntentHelper {
+        static boolean sendWithActivityStart(Context ctx, PendingIntent pi) {
+            if (Build.VERSION.SDK_INT < 34 || pi == null) return false;
+            try {
+                ActivityOptions opts = ActivityOptions.makeBasic();
+                opts.setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+                pi.send(ctx, 0, null, null, null, null, opts.toBundle());
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2549,12 +4767,14 @@ public final class SystemBridge {
             return;
         }
         long now = SystemClock.elapsedRealtime();
-        boolean hasBat = btBatteryByAddr.containsKey(addr);
+        boolean hasExactBat = Boolean.TRUE.equals(btBatteryExactByAddr.get(addr));
+        Long batMs = btBatteryUpdatedMsByAddr.get(addr);
+        boolean freshExactBat = hasExactBat && batMs != null && (now - batMs) < 15_000L;
         boolean hasSig = btHfpSignalByAddr.containsKey(addr) || btRssiSignalByAddr.containsKey(addr);
-        if (hasBat && hasSig && addr.equals(lastGattProbeAddr) && (now - lastGattProbeMs) < 30000L) {
+        if (freshExactBat && hasSig && addr.equals(lastGattProbeAddr) && (now - lastGattProbeMs) < 20_000L) {
             return;
         }
-        if (addr.equals(lastGattProbeAddr) && (now - lastGattProbeMs) < 20000L) {
+        if (addr.equals(lastGattProbeAddr) && (now - lastGattProbeMs) < 15_000L) {
             return;
         }
         lastGattProbeAddr = addr;
@@ -2625,7 +4845,7 @@ public final class SystemBridge {
                             if (val != null && val.length > 0) {
                                 int pct = val[0] & 0xFF;
                                 if (pct <= 100) {
-                                    btBatteryByAddr.put(addr, pct);
+                                    recordBtBattery(addr, pct, true);
                                     refreshBluetoothAsync();
                                 }
                             }
@@ -2743,13 +4963,18 @@ public final class SystemBridge {
                 CarStereoBridge.BtSnapshot carBt = carStereoBridge.queryCarStereoBluetooth();
 
                 boolean hasPerm = hasBluetoothConnectPermission();
-                BluetoothAdapter adapter = hasPerm ? BluetoothAdapter.getDefaultAdapter() : null;
-                if (hasPerm) {
+                BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                if (hasPerm && adapter != null) {
                     initBluetoothProfiles();
                 }
 
+                boolean adapterEnabled = false;
+                try {
+                    adapterEnabled = (adapter != null && adapter.isEnabled());
+                } catch (Throwable ignored) {}
+
                 boolean enabled = carBt.connected
-                        || (adapter != null && adapter.isEnabled())
+                        || adapterEnabled
                         || !carStereoBridge.getActiveBtPhonePackage().isEmpty();
                 boolean connected = carBt.connected;
                 String devName = safeStr(carBt.deviceName);
@@ -2758,26 +4983,10 @@ public final class SystemBridge {
                 int batPct = carBt.batteryPct;
                 int sigBars = carBt.signalBars;
 
-                if (!hasPerm && !connected) {
-                    lastBtConnected = false;
-                    btConnectedBannerUntilMs = 0L;
-                    mainHandler.removeCallbacks(btBannerEndRunnable);
-                    NativeBridge.nativeUpdateBluetooth(true, false, "No-devices", -1, -1);
-                    mainHandler.post(listener::onSystemStateUpdated);
-                    return;
-                }
-
-                if (adapter == null && !connected) {
-                    lastBtConnected = false;
-                    btConnectedBannerUntilMs = 0L;
-                    mainHandler.removeCallbacks(btBannerEndRunnable);
-                    NativeBridge.nativeUpdateBluetooth(enabled, false, "No-devices", -1, -1);
-                    mainHandler.post(listener::onSystemStateUpdated);
-                    return;
-                }
-
-                // 1.5 Direct Android AudioManager BT route check (A2DP / SCO / BLE Audio — API 23+, zero hidden-API block)
-                if (audioManager != null && (CarStereoBridge.isPlaceholderBtName(devName) || devAddr.isEmpty())) {
+                // 1.5 Direct Android AudioManager BT route check (A2DP / SCO / BLE Audio — API 23+,
+                //     requires ZERO Bluetooth runtime permission and works even on Android 12-14 before
+                //     BLUETOOTH_CONNECT is granted or when OEM UART BT bypasses BluetoothAdapter!)
+                if (audioManager != null && (!connected || CarStereoBridge.isPlaceholderBtName(devName) || devAddr.isEmpty())) {
                     try {
                         AudioDeviceInfo[] routes = audioManager.getDevices(
                                 AudioManager.GET_DEVICES_OUTPUTS | AudioManager.GET_DEVICES_INPUTS);
@@ -2813,7 +5022,25 @@ public final class SystemBridge {
                     } catch (Throwable ignored) {}
                 }
 
-                if (adapter != null && adapter.isEnabled()) {
+                if (!hasPerm && !connected) {
+                    lastBtConnected = false;
+                    btConnectedBannerUntilMs = 0L;
+                    mainHandler.removeCallbacks(btBannerEndRunnable);
+                    NativeBridge.nativeUpdateBluetooth(true, false, "No-devices", -1, -1);
+                    mainHandler.post(listener::onSystemStateUpdated);
+                    return;
+                }
+
+                if (adapter == null && !connected) {
+                    lastBtConnected = false;
+                    btConnectedBannerUntilMs = 0L;
+                    mainHandler.removeCallbacks(btBannerEndRunnable);
+                    NativeBridge.nativeUpdateBluetooth(enabled, false, "No-devices", -1, -1);
+                    mainHandler.post(listener::onSystemStateUpdated);
+                    return;
+                }
+
+                if (hasPerm && adapter != null && adapterEnabled) {
                     // 2. Fallback to standard Android Source/LE/GATT profiles & bonded devices when Car Sink didn't match
                     if (connectedDev == null && btHeadsetProxy != null) {
                         try {
@@ -2919,10 +5146,15 @@ public final class SystemBridge {
                 String lookupAddr = (connectedDev != null)
                         ? CarStereoBridge.normalizeMac(connectedDev.getAddress())
                         : devAddr;
+                boolean batIsFreshExact1Pct = false;
                 if (!lookupAddr.isEmpty()) {
-                    if (batPct < 0) {
-                        Integer cachedBat = btBatteryByAddr.get(lookupAddr);
-                        if (cachedBat != null) batPct = cachedBat;
+                    Integer cachedBat = btBatteryByAddr.get(lookupAddr);
+                    boolean cachedExact = Boolean.TRUE.equals(btBatteryExactByAddr.get(lookupAddr));
+                    Long cachedMs = btBatteryUpdatedMsByAddr.get(lookupAddr);
+                    boolean cachedFresh = (cachedMs != null && (nowMono - cachedMs) < 120_000L);
+                    if (cachedBat != null && (batPct < 0 || (cachedExact && cachedFresh))) {
+                        batPct = cachedBat;
+                        batIsFreshExact1Pct = cachedExact && (cachedMs != null && (nowMono - cachedMs) < 20_000L);
                     }
                     if (sigBars < 0) {
                         Integer hfpSig = btHfpSignalByAddr.get(lookupAddr);
@@ -2931,13 +5163,16 @@ public final class SystemBridge {
                         else if (rssiSig != null) sigBars = rssiSig;
                     }
                 }
-                if (batPct < 0 && connectedDev != null) {
+                if (!batIsFreshExact1Pct && connectedDev != null) {
                     int hiddenBat = CarStereoBridge.readHiddenDeviceBatteryLevel(connectedDev);
                     if (hiddenBat >= 0) batPct = hiddenBat;
                 }
                 PhoneBridgeReceiver.Snapshot brSnap = carStereoBridge.getPhoneBridgeSnapshot();
                 if (brSnap.fresh) {
-                    if (brSnap.batteryPct >= 0) batPct = brSnap.batteryPct;
+                    if (brSnap.batteryPct >= 0) {
+                        batPct = brSnap.batteryPct;
+                        batIsFreshExact1Pct = true;
+                    }
                     if (brSnap.signalBars >= 0) sigBars = brSnap.signalBars;
                     if (CarStereoBridge.isPlaceholderBtName(devName)
                             && !CarStereoBridge.isPlaceholderBtName(brSnap.deviceName)) {
@@ -2951,7 +5186,7 @@ public final class SystemBridge {
                 }
                 // Show "Phone Connected" briefly for 1.5s on initial connect, then reveal real device name!
                 String displayBtName = (nowMono < btConnectedBannerUntilMs) ? "Phone Connected" : devName;
-                if (enabled && connectedDev != null && (batPct < 0 || sigBars < 0)) {
+                if (enabled && connectedDev != null && (!batIsFreshExact1Pct || sigBars < 0)) {
                     probeBleGattTelemetryIfNeeded(connectedDev);
                 }
 
@@ -2975,6 +5210,9 @@ public final class SystemBridge {
      */
     @SuppressLint("MissingPermission")
     private void refreshStandardAndroidDeviceAndBluetooth() {
+        if (localTelemetry != null) {
+            localTelemetry.refreshBatteryNow();
+        }
         int localBat = (localTelemetry != null) ? localTelemetry.getBatteryPct() : -1;
         int localSig = (localTelemetry != null) ? localTelemetry.getSignalBars() : -1;
 
@@ -3435,8 +5673,11 @@ public final class SystemBridge {
 
             NativeBridge.nativeUpdateWifi(true, connected, level);
             mainHandler.post(listener::onSystemStateUpdated);
-            if (connected && !weatherSyncedOnce && weatherSyncAllowed && !displayBlackout) {
-                refreshWeatherAsync(false);
+            if (connected && weatherSyncAllowed && !displayBlackout && isDeviceScreenInteractive()) {
+                long elapsed = System.currentTimeMillis() - lastWeatherFetchMs;
+                if (!weatherSyncedOnce || lastWeatherFetchMs == 0L || elapsed >= 120_000L) {
+                    refreshWeatherAsync(!weatherSyncedOnce, false);
+                }
             }
         });
     }
@@ -3495,8 +5736,15 @@ public final class SystemBridge {
             f.addAction("com.hct.acc.on");
             f.addAction("com.xyauto.acc.off");
             f.addAction("com.xyauto.acc.on");
+            f.addAction("com.ts.MainUI.ACC_OFF");
+            f.addAction("com.ts.MainUI.ACC_ON");
+            f.addAction("com.autochips.acc.off");
+            f.addAction("com.autochips.acc.on");
             f.addAction("com.android.ecar.recv.action.ACC_OFF");
             f.addAction("com.android.ecar.recv.action.ACC_ON");
+            // Jancar (JCRK01 / JCAC / AC8227L / AC8257) ACC & wake broadcasts
+            f.addAction(CarBootWakeReceiver.ACTION_JANCAR_ACC);
+            f.addAction(CarBootWakeReceiver.ACTION_JANCAR_WAKE);
             if (Build.VERSION.SDK_INT >= 33) {
                 appCtx.registerReceiver(powerAndAccReceiver, f, Context.RECEIVER_EXPORTED);
             } else {
@@ -3525,25 +5773,40 @@ public final class SystemBridge {
 
     private void onPowerOrScreenOff() {
         mainHandler.removeCallbacks(mediaProgressTicker);
+        mainHandler.removeCallbacks(artRetryRunnable);
+        mainHandler.removeCallbacks(liveTelemetryTicker);
+        mainHandler.removeCallbacks(gpsSpeedZeroWatchdogRunnable);
+        mainHandler.removeCallbacks(otaAutoCheckRunnable);
         carStereoBridge.onLauncherPause();
+        if (EditionConfig.IS_CAR_STEREO) {
+            BtAudioKeepAliveService.onExternalAccOrScreenOff();
+        }
         stopWeatherSync();
         pauseLocationUpdates();
+        mainHandler.post(() -> listener.onPowerStateChanged(false));
     }
 
     private void onPowerOrScreenOn() {
         displayBlackout = false;
         weatherSyncAllowed = true;
         carStereoBridge.onLauncherResume();
+        if (EditionConfig.IS_CAR_STEREO) {
+            BtAudioKeepAliveService.onExternalAccOrScreenOn(appCtx);
+        }
         startLocationUpdates();
-        // Sync weather on ignition/screen wake (with 60s anti-bounce guard) + schedule every 50 min
+        // Realtime weather sync on ignition/screen wake (15s anti-bounce) + schedule every 5 min
         long elapsed = System.currentTimeMillis() - lastWeatherFetchMs;
         if (lastWeatherFetchMs == 0L || elapsed >= WEATHER_WAKE_DEBOUNCE_MS) {
             refreshWeatherAsync(true, false);
         }
         scheduleNextWeatherSync();
+        scheduleLiveTelemetryTicker();
         if (isResumed) {
             refreshMediaController();
+            refreshBluetoothAsync();
             refreshWifiAsync();
+            scheduleOtaAutoCheck(1_500L);
+            mainHandler.post(() -> listener.onPowerStateChanged(true));
         }
     }
 
@@ -3581,9 +5844,14 @@ public final class SystemBridge {
     }
 
     private void pauseLocationUpdates() {
+        mainHandler.removeCallbacks(gpsSpeedZeroWatchdogRunnable);
+        smoothedGpsSpeedKmh = 0f;
+        gpsLowDisplacementStreak = 0;
+        prevGpsSpeedFixMs = 0L;
         try {
             if (locationManager != null) {
-                locationManager.removeUpdates(locationListener);
+                locationManager.removeUpdates(gpsLocationListener);
+                locationManager.removeUpdates(networkLocationListener);
             }
         } catch (Throwable ignored) {}
     }
@@ -3598,15 +5866,23 @@ public final class SystemBridge {
         if (!fine && !coarse) return;
 
         try {
+            // CRITICAL: minDistance MUST be 0f for GPS_PROVIDER so stopped vehicles still receive
+            // 0 km/h fixes instead of freezing on the last moving fix (e.g. 5 km/h)!
             if (fine && locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1200L, 2f, locationListener, Looper.getMainLooper());
+                locationManager.removeUpdates(gpsLocationListener);
+                locationManager.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER, 500L, 0f, gpsLocationListener, Looper.getMainLooper());
             }
+            locationManager.removeUpdates(networkLocationListener);
             if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 30000L, 200f, locationListener, Looper.getMainLooper());
+                locationManager.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER, 20_000L, 100f, networkLocationListener, Looper.getMainLooper());
             }
             if (fine && locationManager.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
-                locationManager.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 15000L, 50f, locationListener, Looper.getMainLooper());
+                locationManager.requestLocationUpdates(
+                        LocationManager.PASSIVE_PROVIDER, 15_000L, 100f, networkLocationListener, Looper.getMainLooper());
             }
+            // Seed weather lat/lon from last known location ONLY (NEVER feed stale cached speed to speedometer!)
             Location bestLast = null;
             List<String> providers = locationManager.getProviders(true);
             if (providers != null) {
@@ -3620,7 +5896,10 @@ public final class SystemBridge {
                 }
             }
             if (bestLast != null) {
-                locationListener.onLocationChanged(bestLast);
+                lastLat = bestLast.getLatitude();
+                lastLon = bestLast.getLongitude();
+                hasGpsCoords = true;
+                maybeRefreshRealtimeWeatherFromLocation();
             }
         } catch (Throwable ignored) {}
     }
@@ -3684,6 +5963,8 @@ public final class SystemBridge {
 
                     String city = resolveCityName(lat, lon);
                     lastWeatherFetchMs = System.currentTimeMillis();
+                    lastWeatherLat = lat;
+                    lastWeatherLon = lon;
                     weatherSyncedOnce = true;
                     if (fetchedWithGps) {
                         weatherFetchedWithRealGps = true;

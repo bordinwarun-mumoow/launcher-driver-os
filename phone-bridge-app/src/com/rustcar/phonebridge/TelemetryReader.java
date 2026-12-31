@@ -272,6 +272,8 @@ public final class TelemetryReader {
         if (batteryReceiverRegistered) return;
         try {
             IntentFilter f = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            f.addAction(Intent.ACTION_POWER_CONNECTED);
+            f.addAction(Intent.ACTION_POWER_DISCONNECTED);
             Intent sticky = appCtx.registerReceiver(batteryReceiver, f);
             batteryReceiverRegistered = true;
             if (sticky != null) {
@@ -289,13 +291,7 @@ public final class TelemetryReader {
     }
 
     private void refreshBatteryNow() {
-        try {
-            Intent sticky = appCtx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            if (sticky != null) {
-                parseBatteryIntent(sticky);
-            }
-        } catch (Throwable ignored) {}
-        if (batteryPct < 0 && batteryManager != null) {
+        if (batteryManager != null) {
             try {
                 int cap = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
                 if (cap >= 0 && cap <= 100) {
@@ -303,20 +299,42 @@ public final class TelemetryReader {
                 }
             } catch (Throwable ignored) {}
         }
+        try {
+            Intent sticky = appCtx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (sticky != null) {
+                parseBatteryIntent(sticky);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private boolean parseBatteryIntent(Intent intent) {
         if (intent == null) return false;
-        int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-        int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
-        int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-
         int pct = batteryPct;
-        if (level >= 0 && scale > 0) {
-            pct = Math.max(0, Math.min(100, Math.round((level * 100f) / scale)));
+        if (batteryManager != null) {
+            try {
+                int cap = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                if (cap >= 0 && cap <= 100) {
+                    pct = cap;
+                }
+            } catch (Throwable ignored) {}
         }
-        boolean chg = (status == BatteryManager.BATTERY_STATUS_CHARGING
-                || status == BatteryManager.BATTERY_STATUS_FULL);
+        if (pct < 0 || Intent.ACTION_BATTERY_CHANGED.equals(intent.getAction())) {
+            int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+            if (level >= 0 && scale > 0 && pct < 0) {
+                pct = Math.max(0, Math.min(100, (level * 100) / scale));
+            }
+        }
+        int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        boolean chg = charging;
+        if (status >= 0) {
+            chg = (status == BatteryManager.BATTERY_STATUS_CHARGING
+                    || status == BatteryManager.BATTERY_STATUS_FULL);
+        } else if (Intent.ACTION_POWER_CONNECTED.equals(intent.getAction())) {
+            chg = true;
+        } else if (Intent.ACTION_POWER_DISCONNECTED.equals(intent.getAction())) {
+            chg = false;
+        }
 
         boolean changed = (pct != batteryPct) || (chg != charging);
         batteryPct = pct;

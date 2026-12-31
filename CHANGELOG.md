@@ -1,5 +1,94 @@
 # Changelog
 
+## v1.3.H9 — Redesigned Kenwood + Pioneer Hardware Update Icon (2026-12-29)
+- **Authentic Kenwood eXcelon + Pioneer DMH Update Icon (`1.3.H9-CarStereo` & `1.3.H9-Standard`, `versionCode 39`, tag `v1.3.H9`):**
+  - Replaced the generic glossy blue rounded-square Update icon with a pure floating machined **brushed-aluminum dual-sweep ring** featuring CNC tangent-aligned arrowheads (matching the exact brushed-silver mass and finish of the Pioneer Settings gear) and a solid **Kenwood/Pioneer instrument-blue** firmware download arrow & load tray in the center (zero per-frame heap allocations, zero glow spam).
+  - Removed the orange corner dot from the icon itself so the single crisp solid amber-orange indicator appears **only beside the `Update ●` label**.
+
+## vHL8 — Move Video-Only Live Wallpaper Controls to `Settings → Display` (2026-12-29)
+- **Moved `// Live Wallpaper (Video)` to `Settings → Display` (`HL8-CarStereo` & `HL8-Standard`, `versionCode 38`, tag `vHL8`):**
+  - Relocated all Live Wallpaper controls out of `Settings → General` into `Settings → Display` directly beneath `Custom Gallery Wallpaper` and above `Display & System` — keeping `General` clean and spacious with zero scroll across all car screens (`1024x600` to `2400x1080`).
+- **Removed `Source` Selector (Video-Only Mode):**
+  - Removed the `Source` (`Shader` / `Video`) button so Live Wallpaper exclusively uses user-selected Video (`360p`–`4K` & `Original` Fast-Path via `SurfaceView`).
+  - Tapping the **`Live Wallpaper`** switch when no video has been chosen yet immediately opens the Video File Picker; once optimized/remuxed, playback starts automatically.
+
+## vHL7 — Flexible 360p–4K & Original Fast-Path Live Wallpaper + MediaCodecList Hardware Capability Guard (2026-12-29)
+- **Version Update (`HL7-CarStereo` & `HL7-Standard`, `versionCode 37`, tag `vHL7`):**
+  - Updated versionName to `HL7` across build scripts, OTA manifest, About screen, and Rust/Java defaults (`minSdk 25` / Android 7.1+ through Android 16).
+- **Hardware Video Decoder Detection (`WallpaperProfileManager` + `MediaCodecList`):**
+  - Queries real hardware H.264 (`video/avc`) & H.265 (`video/hevc`) decoders via `MediaCodecList(REGULAR_CODECS)` + `VideoCapabilities.isSizeSupported()` (API 29+ `isHardwareAccelerated()`; API 25–28 software-codec filter).
+  - Auto-selects optimal recommended video resolution: `360p` on Low-RAM (`<= 1200MB`), `720p` on Standard (`2–3GB`), and `1080p` on `4GB+` devices (capped by hardware decode limit), displaying live Hardware Status (`RAM Profile | Max HW Decode`) in General Settings.
+- **Flexible Video Wallpaper (`360p` – `4K 2160p` + `Original` Lossless Fast-Path):**
+  - Added 7 selectable Video Resolution presets in **Settings → General**: **`Auto`**, **`Original`**, **`360p`**, **`480p`**, **`720p`**, **`1080p`**, **`4K (2160p)`** (persisted in `car_launcher.cfg` + `SharedPreferences`).
+  - **Strict No-Upscaling:** Never upscales videos above their native source dimensions.
+  - **Instant Fast-Path for `Original` (or target == source):** Strips audio via `MediaExtractor → MediaMuxer` with ZERO video re-encoding on compatible H.264/HEVC streams, preserving 100% original quality.
+  - **Hardware Safety Warning Dialog:** Warns before processing high-res (`1080p`/`4K`/high-res `Original`) videos exceeding hardware decode capability or Low-RAM limits, offering one-tap **Auto-Downscale** to max safe resolution or **Proceed Anyway**.
+  - **Adaptive H.264 Profile/Level:** Uses Baseline L3.1 (`<= 720p`), Main L4.0 (`1080p`), and High L5.1 (`4K`) with automatic vendor OMX fallback.
+
+## vHL6 — Ultra-Lightweight In-App Live Wallpaper (OpenGL ES 2.0 Shader + Hardware MediaCodec Video) (2026-12-29)
+- **Version Update (`HL6-CarStereo` & `HL6-Standard`, `versionCode 36`, tag `vHL6`):**
+  - Updated versionName to `HL6` across build scripts, OTA manifest, About screen, and Rust/Java defaults (`minSdk 25` / Android 7.1+ through Android 16).
+- **Zero-Waste In-App Background Layer (`LiveWallpaperHost` inside `MainActivity`, zero `WallpaperService`):**
+  - Bottom-most hardware background layer behind a transparent `LauncherView`, completely detached when OFF (0% CPU/GPU, 0 VRAM).
+  - Strict lifecycle management: pauses rendering immediately in `onPause()`, Display Blackout, and ACC OFF / Screen OFF; destroys GL context and releases `MediaPlayer` in `onStop()` on Low-RAM (`<= 1200MB`) head units and restores cleanly in `onResume()`.
+  - Low-memory failsafe (`onTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL)`): immediately stops Live Wallpaper and falls back to the cached static first-frame JPEG / static launcher wallpaper to prevent LMK crashes.
+- **Auto-Detect Hardware RAM Profile (`WallpaperProfileManager`):**
+  - **Low-RAM (`<= 1200MB` or `isLowRamDevice()`):** defaults to `30 FPS`, `0.25x` GL resolution scale, `RGB_565` (`5-6-5-0`), `640x360` (360p) @ `24fps` `~900kbps` H.264 Baseline Profile, aggressive `onStop()` teardown.
+  - **Standard (`> 1200MB`):** defaults to `60 FPS`, `0.50x` GL resolution scale, `RGB_888` (`8-8-8-0`), `1280x720` (720p) @ `30fps` `~2.5Mbps` H.264.
+- **Two Live Wallpaper Modes + Smooth 30/60 FPS Controller:**
+  - **Mode A (`ProceduralShaderWallpaperView` + `ChoreographerFpsController`):** Zero-allocation OpenGL ES 2.0 dark Pioneer automotive speed-wave fragment shader with `SurfaceHolder.setFixedSize()` scaling and `RENDERMODE_WHEN_DIRTY` paced strictly by `Choreographer.FrameCallback` (`30` / `60 FPS`).
+  - **Mode B (`VideoWallpaperOptimizer` + `VideoWallpaperView`):** Zero-FFmpeg hardware `MediaCodec` + `MediaExtractor` + `MediaMuxer` + EGL14 Surface-to-Surface transcoder (strips audio 100%, scales 360p/720p H.264, auto-trims >30s with warning, extracts & caches first-frame JPEG thumbnail behind a hardware `SurfaceView` — never `TextureView` — with seamless muted looping and zero black-screen flicker).
+- **General Settings (`Settings → General`) Live Wallpaper Section:**
+  - Added Master `Live Wallpaper` ON/OFF switch, `Source` selector (`Shader` / `Video`), `Video` file picker + live optimization progress dialog, `FPS` selector (`30 FPS` / `60 FPS`), and right-aligned Auto-Optimize RAM Profile badge (`Low-RAM · 360p` / `Standard · 720p`).
+
+## v1.3.5 H5 — Auto Check Update Toggle (General Settings) & Zero-Body 60s HEAD OTA Probe (2026-12-29)
+- **User-Controllable `Auto Check Update` Switch in `Settings → General` (BOTH Editions — `1.3.5 H5-CarStereo` & `1.3.5 H5-Standard`, `versionCode 35`):**
+  - Added a dedicated **`Auto Check Update`** ON/OFF toggle card right in `Settings → General` (`Automation & Apps` row alongside `Auto-Open DSP` and `Auto-Open Map`), persisted atomically in `car_launcher.cfg` (`auto_check_ota=1|0`, default ON) and restored on Factory Reset.
+  - Turning OFF immediately cancels all periodic OTA timers (0 network bytes, 0% CPU); turning ON triggers an instant zero-body check.
+- **Lowest-Resource Automatic Update Detection (Zero-Body `HEAD` Redirect Probe Every 60 Seconds):**
+  - Replaced periodic full JSON downloads with a single no-redirect HTTPS **`HEAD`** probe against `.../releases/latest/download/ota.json` with `Cache-Control: no-cache, no-store, max-age=0` + `Pragma: no-cache`.
+  - GitHub returns `302 Found` with `Location: .../releases/download/<tag>/ota.json` (~350 bytes total, ZERO response body, ZERO JSON download/parsing, `< 0.01%` CPU, ~21 KB/hour while foregrounded).
+  - Whenever a new release tag is published, it downloads `ota.json` directly from the resolved `Location` URL within `≤ 60s` (or `+1.5s` on launch/resume/network/ACC wake), immediately flips the Home Dock `Settings` icon to **`Update ●`** (glossy blue Update icon + orange circle) with a Home toast, and **stops polling completely (`0 bytes / 0% CPU`)** once detected or whenever paused, screen OFF, display blackout, or ACC OFF.
+
+## v1.3.5 H4 — Cleaner EQ Header: Tap Selected EQ App Logo Directly (2026-12-29)
+- **Removed `Open DSP / EQ` Button on Page 2 (BOTH Editions — `1.3.5 H4-CarStereo` & `1.3.5 H4-Standard`, `versionCode 34`):**
+  - Replaced the right-hand `Open DSP / EQ` text button with a crisp smoked-glass tappable **DSP/EQ App Logo** on the left side of the Page 2 EQ header (`eq_launch_btn`), leaving only **`EQ: ON / OFF`** and **`Select App`** on the right for a cleaner, more spacious header.
+
+## v1.3.5 H3 — Truly Automatic Home Dock `Update ●` Auto-Detection (2026-12-29)
+- **Instant & Periodic Automatic OTA Detection (BOTH Editions — `1.3.5 H3-CarStereo` & `1.3.5 H3-Standard`, `versionCode 33`):**
+  - Fixed `GitHubOtaUpdater` so the Settings dock icon automatically transforms into **`Update ●`** without requiring a manual "Check Update" tap: forces an unthrottled live check (`+2s`) on cold start / post-upgrade / Wi-Fi connect / screen wake, re-polls silently every **3 minutes** while foregrounded (0% background/sleep CPU), disables HTTP response caching (`setUseCaches(false)` + `Cache-Control: no-cache`), uses modern `NetworkCapabilities` internet detection, and persists pending `AVAILABLE` update state across restarts.
+  - Fixed `LauncherView.syncFromRust()` to kick the toast fade animation (`fState[5] > 0`) when background OTA notifies of a new release on an idle Home screen.
+
+## v1.3.5 H2 — 0 dB Headroom & Peak Limiter + 40ms Audio Frame Buffer Tuning (2026-12-29)
+- **Full-Loudness Bass Boost (0.0 dB Headroom + 0.0 dB Peak Limiter, BOTH Editions — `1.3.5 H2-CarStereo` & `1.3.5 H2-Standard`, `versionCode 32`):**
+  - Removed the aggressive negative preamp attenuation cut in `Api28EqHelper` (and API 25–27 legacy `Equalizer`) so increasing **Bass Boost** (now up to `+6.0 dB` smooth low-shelf across `50Hz–200Hz`) or EQ bands NEVER lowers overall song/vocal loudness.
+  - Tuned the stereo-linked `DynamicsProcessing.Limiter` to **`threshold = 0.0 dB`**, `ratio = 20:1`, `attack = 5.0 ms`, `release = 160 ms`, `postGain = 0.0 dB` — preserving 100% loudness below `0 dBFS` while smoothly clamping only float32 peaks crossing `0 dBFS`.
+- **40ms Audio Buffer / STFT Frame Delay (`setPreferredFrameDuration(40.0f)`, fallback `20.0f` -> default):**
+  - Expanded the `DynamicsProcessing` STFT audio buffer window 4× (from AOSP's default `10ms` / ~86–100 Hz coarse bins to `40ms` / ~25 Hz fine bins), eliminating hollow, phase-smeared, blurry timbre ("เสียงพร่าๆ โปร่งๆ") and delivering tighter, punchier low-end and focused vocals on both Car Stereo and Standard Android devices.
+
+## v1.3.5 H1 — Display & System Reorganization + Home Dock Update Notification Icon (2026-12-29)
+- **Moved `// Display & System` to `Settings → Display` (BOTH Editions — `1.3.5 H1-CarStereo` & `1.3.5 H1-Standard`, `versionCode 31`):**
+  - Relocated all 8 `Display & System` tiles (`Edit Home Dock`, `Refresh Weather`, `Clock`, `Temp`, `Set Default Home`, `Media Access`, `Android Settings`, `Reset Home Dock`) out of the `General` overview tab into `Settings → Display` right beneath `Appearance & Wallpaper` and `Custom Gallery Wallpaper`, leaving `General` cleaner with taller touch targets.
+- **Dynamic Home Dock Update Notification (`Update ●`):**
+  - Whenever a GitHub OTA update is available (`AVAILABLE`, `DOWNLOADING`, or `READY_TO_INSTALL`), the Home Dock `Settings` slot automatically transforms its icon from the silver gear into a glossy blue Pioneer **Update** icon (with circular OTA update arrows, download glyph & orange notification badge) and changes its label from `Settings` to **`Update` followed by a glowing orange circle (`●`)** — plus an orange dot on the `System` Settings tab.
+  - Shortened silent OTA auto-check interval from 24 hours to 30 minutes and triggered automatic check on network connect (`+4s`) and startup/resume (`+6s`).
+
+## v1.3.5 — Clip-Safe Audio Engine, EQ ON/OFF Toggle, Universal DSP Detection & Persistent Car Stereo Phone Status (2026-12-29)
+- **Zero-Touch DSP Protection & Explicit EQ ON/OFF Toggle (BOTH Editions — `1.3.5-CarStereo` & `1.3.5-Standard`, `versionCode 30`):**
+  - Built-in 13-band Equalizer now defaults to **OFF** (`eq_enabled = false`, `bass_boost = 0`, `virtualizer = 0`) and NEVER instantiates or attaches global session-0 AudioEffects (`DynamicsProcessing`, `Equalizer`, `BassBoost`, `Virtualizer`, or `LoudnessEnhancer` at `0..100%` volume) while OFF — eliminating DSP frequency-curve drop and double-EQ over-sound on launch across all hardware & software DSPs.
+  - Added prominent **EQ: ON / EQ: OFF** toggle controls both on **Page 2 (13-Band EQ header)** (with clear bypass visual indicator) and inside **Settings → Audio (`Built-in Equalizer`)**. Toggling OFF immediately disables and releases all session-0 AudioEffects for 100% bit-transparent native DSP passthrough.
+- **Anti-Distortion Clip-Safe EQ for Q11, TQ9 & All Android Car Head Units (Car Stereo + API 28+ / API 25-27):**
+  - Fixed stereo `channelCount = 2` (was mono `1`) in `Api28EqHelper`, added **automatic dynamic negative preamp headroom compensation** (`-maxPositiveDb - 2.5 dB` Car Stereo / `-1.0 dB` Standard), folded Bass Boost cleanly into low-frequency Post-EQ bands (`50Hz–200Hz`) to eliminate buggy Android HAL `BassBoost(0, 0)` crackling on Q11/TQ9/Allwinner/Unisoc/MTK head units, tuned the soft mastering limiter (`-2.0 dB` Car Stereo, `8:1`), lazily attaches/caps `Virtualizer` only when `> 0`, and added **subtractive anti-clipping normalization** (`maxBand <= 0 dB`) for Android 7.1–8.1 legacy `Equalizer`.
+- **Universal Hardware & Software DSP Auto-Detector (`DspDetector`, BOTH Editions):**
+  - Automatically detects Car Head-Unit Hardware/MCU DSP chips & OEM platforms (Q11, TQ9, AKM AK7604/AK7738, ROHM BD37xxx/BU32107, ST TDA7719/TDA7419, FYT/SYU, Topway TS10/TS18, NWD, XYAuto, Microntek/HCT, QF, Jancar, KSW), Android vendor `AudioEffect` DSPs (Dolby Atmos, DTS:X, Dirac, Samsung SoundAlive, HONOR/Huawei Histen, Xiaomi Mi Sound, OReality, Sony DSEE, ASUS AudioWizard, Harman/Kardon, B&O, Waves, Arkamys), and dedicated DSP apps (Wavelet, ViPER4Android, JamesDSP, Poweramp EQ) while ignoring generic stock AOSP effects/MusicFX.
+  - Strictly conditional UI: displays the detected DSP card in **Settings → Audio** (with `Active · Bypass` / `Active · Dual EQ` status + tap-to-open) and **`Audio DSP:`** row in **Settings → About** ONLY when a DSP is detected; hides completely when no DSP is present.
+- **Persistent Connected Phone Status Across Bluetooth Audio & Streaming Apps (Car Stereo Edition ONLY):**
+  - Fixed `CarStereoBridge` & `SystemBridge` so switching playback from Bluetooth Audio to local head-unit streaming apps (Spotify, YouTube Music, JOOX, etc.) never clears connected phone name, battery %, or cellular signal: stopped `*.bt.music` `state=0`, `ACTION_A2DP_RELEASE`, `ACTION_A2DP_SINK_CONN` disconnect, and `BluetoothA2dp` disconnect from wiping HFP/Phone-Bridge phone state, kept live `PhoneBridgeReceiver` telemetry active across media switches (`120s` TTL), and added a low-power `15s` active-foreground BT keepalive refresh.
+
+## v1.3.4.h8 — Car Stereo Only: Live BT Diagnostics in Settings → Bluetooth (2026-12-28)
+- **Live Head-Unit BT Probe (`1.3.4.h8-CarStereo`, `versionCode 29` only):** Added a zero-allocation smoked-glass **BT Diagnostics** panel inside Settings → `Bluetooth` (Car Stereo edition only) displaying live raw responses from `com.bt.bc03` (`TX #38 getConnectDevice`, `TX #16 getRemoteDeviceName`, `TX #31` paired cache, `TX #10/#20` local BT info), `Settings.System`/`Global` BT keys, `getprop` BT/NWD properties, Android `BluetoothAdapter` bonded/sink devices, `AudioManager` BT routes, `CarNotificationListener` BT notifications, and installed BT packages so head-unit quirks (such as LEXIA K2401 returning `Nobody`/MAC) can be diagnosed in one screenshot.
+- **Standard Android (`1.3.4.h6-Standard`, `versionCode 27`) & Phone Bridge (`1.3.0-CarStereo`, `versionCode 16`) unchanged.**
+
 ## v1.3.4.h7 — Car Stereo Only Hotfix: Direct Head-Unit Bluetooth Device Name (2026-12-28)
 - **Zero-Companion Direct Head-Unit BT Name (`1.3.4.h7-CarStereo`, `versionCode 28` only):** Reads the connected phone's real name directly from the car stereo's built-in Bluetooth app/service without needing the separate Phone Bridge companion app:
   - Added wire-compatible `com.bt.BTDevice` Parcelable (`6/7/8`-field BC03 firmware safe) + `<queries>` for `com.bt.bc03` / `com.nwd.android.phone` / `com.nwd.bt.music`.

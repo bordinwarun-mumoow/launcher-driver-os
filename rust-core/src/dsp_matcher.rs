@@ -252,8 +252,13 @@ pub fn build_default_home_slots(apps: &[InstalledApp]) -> [Option<AppSlot>; MAX_
     slots[4] = pick(
         apps,
         &mut used,
-        &["com.nwd.bt.music", "bt.music", "btmusic", "btav", "bluetoothmusic", "a2dp", "syu.music", "ts.btmusic", "xyauto.btmusic", "microntek.btmusic", "hct.btmusic"],
-        &["bt music", "bluetooth audio", "bluetooth music", "เพลงบลูทูธ"],
+        &[
+            "com.nwd.bt.music", "com.xyauto.btmusic", "com.ts.btmusic", "com.syu.btmusic",
+            "com.jancar.btmusic", "com.qf.btmusic", "com.car.btmusic", "com.tw.btmusic",
+            "com.microntek.btmusic", "com.hct.btmusic", "bt.music", "bt_music", "btmusic",
+            "btav", "bluetoothmusic", "bluetooth.music", "btaudio", "bt_audio", "a2dp", "com.syu.music",
+        ],
+        &["bt music", "bluetooth audio", "bluetooth music", "bt audio", "เพลงบลูทูธ", "เสียงบลูทูธ"],
     )
     .map(|s| AppSlot::new(s.package_name, "Bluetooth Audio"))
     .or_else(|| Some(AppSlot::new(INTERNAL_BT_AUDIO_PKG, "Bluetooth Audio")));
@@ -306,13 +311,112 @@ pub fn build_default_page3_slots(apps: &[InstalledApp], primary_map_pkg: &str) -
     slots
 }
 
+/// Rejects non-Bluetooth car utilities (3D Car launcher/screensaver, Car Assistant, Driving/Theme,
+/// Car Settings, System Monitor, Assistive Ball, EQ/DSP, AUX, Radio, CarPlay/Android Auto bridge)
+/// so they can NEVER hijack the Bluetooth / Phone card on head units like Alpha Finnix T7 2K!
+pub fn is_blacklisted_non_bt_app(pkg: &str, lbl: &str) -> bool {
+    let p = pkg.to_ascii_lowercase();
+    let l = lbl.trim().to_ascii_lowercase();
+    if p.contains("rustcar.launcher") || p == "com.android.settings" {
+        return true;
+    }
+    // Never blacklist an app explicitly titled "Bluetooth" / "บลูทูธ" / "BT Phone"
+    if l == "bluetooth"
+        || l == "bt phone"
+        || l == "car bluetooth"
+        || l == "บลูทูธ"
+        || l == "โทรศัพท์บลูทูธ"
+    {
+        return false;
+    }
+
+    const BLOCKED_PKG_TOKENS: &[&str] = &[
+        "carassistant",
+        "assistant",
+        "cardriving",
+        "driving",
+        "carmodel",
+        "screensaver",
+        "dream",
+        "theme",
+        "launcher",
+        "carinfo",
+        "carset",
+        "carsetting",
+        "dashboard",
+        "speedo",
+        "monitor",
+        "floatball",
+        "assistivetouch",
+        "carlife",
+        "zlink",
+        "tlink",
+        "carlink",
+        "carbit",
+        "easyconn",
+        "mirror",
+        "dvr",
+        "camera",
+        "avin",
+        ".aux",
+        ".radio",
+        "fmradio",
+        ".dsp",
+        "equalizer",
+        "musicfx",
+        "video",
+        "gallery",
+        "weather",
+        "navi",
+        ".maps",
+        "mainui",
+        "3dcar",
+        ".3d.",
+    ];
+    if BLOCKED_PKG_TOKENS.iter().any(|t| p.contains(t)) {
+        return true;
+    }
+
+    const BLOCKED_LABEL_TOKENS: &[&str] = &[
+        "ผู้ช่วยรถ",
+        "ปุ่มผู้ช่วย",
+        "การตั้งค่ารถ",
+        "ตั้งค่ารถ",
+        "ติดตามระบบ",
+        "ธีม",
+        "การฉายจอภาพ",
+        "การนำทาง",
+        "วิทยุ",
+        "วิดีโอ",
+        "แกลเลอรี",
+        "car assistant",
+        "3d car",
+        "cardriving",
+        "driving",
+        "screensaver",
+        "theme",
+        "launcher",
+        "car settings",
+        "car info",
+        "dashboard",
+        "dsp",
+        "carplay",
+        "android auto",
+    ];
+    if l == "aux" || l == "radio" || BLOCKED_LABEL_TOKENS.iter().any(|t| l.contains(t)) {
+        return true;
+    }
+    false
+}
+
 /// Score an installed app for being the Android Car Stereo's native OEM Bluetooth / Phone app.
 /// Strongly prioritizes real car head-unit BT suites (FYT/SYU, Topway TS10/TS18, XYAuto/8227L,
-/// AutoChips, Goodocom GOCSDK, Microntek/HCT, NWD, Jancar, KSW) over stock Android dialers.
+/// AutoChips, Goodocom GOCSDK, Microntek/HCT, NWD, Jancar, KSW, QF, Alpha Finnix) over stock dialers,
+/// while strictly rejecting 3D Car / Car Assistant / Theme / Launcher / MainUI apps.
 pub fn score_bt_phone_app(app: &InstalledApp) -> i32 {
     let pkg = app.package_name.to_ascii_lowercase();
-    let lbl = app.label.to_ascii_lowercase();
-    if pkg.contains("rustcar.launcher") || pkg == "com.android.settings" {
+    let lbl = app.label.trim().to_ascii_lowercase();
+    if is_blacklisted_non_bt_app(&pkg, &lbl) {
         return 0;
     }
 
@@ -325,6 +429,7 @@ pub fn score_bt_phone_app(app: &InstalledApp) -> i32 {
         "com.autochips.bluetooth",
         "com.atc.bt",
         "com.goodocom.gocsdk",
+        "com.goodocom.gocsdkfinal",
         "com.goodocom.bt",
         "com.microntek.bluetooth",
         "com.microntek.bt",
@@ -333,6 +438,7 @@ pub fn score_bt_phone_app(app: &InstalledApp) -> i32 {
         "com.nwd.android.phone",
         "com.nwd.bt",
         "com.jancar.bt",
+        "com.jancar.btphone",
         "com.qf.bt",
         "com.car.bt",
         "com.ecar.bt",
@@ -352,18 +458,39 @@ pub fn score_bt_phone_app(app: &InstalledApp) -> i32 {
         }
     }
 
-    if pkg.contains("btphone") || pkg.contains("carbt") || pkg.contains("car.bt") {
-        score += 130;
-    } else if pkg.ends_with(".bt") || pkg.contains(".bt.") || pkg.contains("bluetooth") {
-        score += 110;
+    if pkg.contains("btphone")
+        || pkg.contains("bt_phone")
+        || pkg.contains("bt.phone")
+        || pkg.contains("carbt")
+        || pkg.contains("car.bt")
+        || pkg.contains("bthf")
+        || pkg.contains("bt_hf")
+        || pkg.contains("bt.hf")
+        || pkg.contains("btcall")
+        || pkg.contains("gocsdk")
+    {
+        score += 135;
+    } else if pkg.ends_with(".bt")
+        || pkg.contains(".bt.")
+        || pkg.contains("bluetooth")
+        || pkg.contains("btapp")
+    {
+        score += 115;
     } else if pkg.contains("dialer") || pkg.contains("android.phone") || pkg.contains("telecom") {
         score += 55;
     }
 
-    if lbl == "bluetooth" || lbl == "bt phone" || lbl == "car bluetooth" || lbl == "บลูทูธ" || lbl == "โทรศัพท์บลูทูธ" {
-        score += 95;
+    // Exact Bluetooth app titles (Thai + English) receive top priority so the real "บลูทูธ" / "Bluetooth"
+    // app ALWAYS wins over generic dialer/car apps regardless of OEM package naming!
+    if lbl == "bluetooth"
+        || lbl == "bt phone"
+        || lbl == "car bluetooth"
+        || lbl == "บลูทูธ"
+        || lbl == "โทรศัพท์บลูทูธ"
+    {
+        score += 220;
     } else if lbl.contains("bluetooth") || lbl.contains("bt phone") || lbl.contains("บลูทูธ") {
-        score += 70;
+        score += 140;
     } else if lbl == "phone" || lbl == "โทรศัพท์" || lbl.contains("dialer") {
         score += 45;
     }
@@ -371,13 +498,15 @@ pub fn score_bt_phone_app(app: &InstalledApp) -> i32 {
     // Avoid matching standalone BT Music player when a dedicated BT Phone app exists
     if pkg.contains("btmusic")
         || pkg.contains("bt.music")
+        || pkg.contains("bt_music")
         || pkg.contains("bluetoothmusic")
         || lbl.contains("bt music")
         || lbl.contains("bluetooth music")
         || lbl.contains("bluetooth audio")
         || lbl.contains("เพลงบลูทูธ")
+        || lbl.contains("เสียงบลูทูธ")
     {
-        score -= 120;
+        score -= 180;
     }
     if score > 0 && app.is_system {
         score += 20;
@@ -394,15 +523,24 @@ pub fn detect_best_bt_phone_app(apps: &[InstalledApp]) -> Option<&InstalledApp> 
 }
 
 pub fn detect_best_bt_music_app(apps: &[InstalledApp]) -> Option<&InstalledApp> {
-    find_best_matching(
-        apps,
+    let candidates: Vec<InstalledApp> = apps
+        .iter()
+        .filter(|a| !is_blacklisted_non_bt_app(&a.package_name, &a.label))
+        .cloned()
+        .collect();
+    let best_pkg = find_best_matching(
+        &candidates,
         &[
-            "com.nwd.bt.music", "com.syu.btmusic", "com.ts.btmusic", "com.xyauto.btmusic",
-            "com.microntek.btmusic", "com.hct.btmusic", "bt.music", "btmusic", "btav",
-            "bluetoothmusic", "a2dp", "com.syu.music",
+            "com.nwd.bt.music", "com.xyauto.btmusic", "com.syu.btmusic", "com.syu.btav",
+            "com.ts.btmusic", "com.jancar.btmusic", "com.qf.btmusic", "com.car.btmusic",
+            "com.tw.btmusic", "com.microntek.btmusic", "com.hct.btmusic", "com.bt.btapp",
+            "bt.music", "bt_music", "btmusic", "btav", "bluetoothmusic", "bluetooth.music",
+            "btaudio", "bt_audio", "a2dp", "com.syu.music",
         ],
-        &["bt music", "bluetooth music", "bluetooth audio", "เพลงบลูทูธ"],
+        &["bt music", "bluetooth music", "bluetooth audio", "bt audio", "เพลงบลูทูธ", "เสียงบลูทูธ"],
     )
+    .map(|a| a.package_name.clone())?;
+    apps.iter().find(|a| a.package_name == best_pkg)
 }
 
 pub fn detect_best_phone_app(apps: &[InstalledApp]) -> Option<&InstalledApp> {

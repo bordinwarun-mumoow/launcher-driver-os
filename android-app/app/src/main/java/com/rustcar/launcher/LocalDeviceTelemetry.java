@@ -48,7 +48,13 @@ public final class LocalDeviceTelemetry {
     private final BroadcastReceiver batteryReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (parseBatteryIntent(intent) && listener != null) {
+            boolean changed;
+            if (intent != null && Intent.ACTION_BATTERY_CHANGED.equals(intent.getAction())) {
+                changed = parseBatteryIntent(intent);
+            } else {
+                changed = refreshBatteryNow();
+            }
+            if (changed && listener != null) {
                 listener.onLocalTelemetryChanged();
             }
         }
@@ -67,13 +73,15 @@ public final class LocalDeviceTelemetry {
         pollSignalNow();
     }
 
-    public void refreshNow() {
-        refreshBatteryNow();
+    public boolean refreshNow() {
+        boolean batChanged = refreshBatteryNow();
         if (telephonyRegMode < 2 && lastExec != null
                 && appCtx.checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
             registerTelephony(lastExec);
         }
+        int prevSig = getSignalBars();
         pollSignalNow();
+        return batChanged || (getSignalBars() != prevSig);
     }
 
     public void stop() {
@@ -93,7 +101,10 @@ public final class LocalDeviceTelemetry {
     private void registerBatteryReceiver() {
         if (batteryReceiverRegistered) return;
         try {
-            Intent sticky = appCtx.registerReceiver(batteryReceiver, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            IntentFilter f = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            f.addAction(Intent.ACTION_POWER_CONNECTED);
+            f.addAction(Intent.ACTION_POWER_DISCONNECTED);
+            Intent sticky = appCtx.registerReceiver(batteryReceiver, f);
             batteryReceiverRegistered = true;
             if (sticky != null) {
                 parseBatteryIntent(sticky);
@@ -109,32 +120,53 @@ public final class LocalDeviceTelemetry {
         batteryReceiverRegistered = false;
     }
 
-    private void refreshBatteryNow() {
-        try {
-            Intent sticky = appCtx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            if (sticky != null) {
-                parseBatteryIntent(sticky);
-            }
-        } catch (Throwable ignored) {}
-        if (batteryPct < 0 && batteryManager != null) {
+    /**
+     * Reads exact live integer battery percentage matching Android SystemUI status bar.
+     * Prefers BatteryManager.BATTERY_PROPERTY_CAPACITY (real-time fuel-gauge %) with sticky fallback.
+     */
+    public boolean refreshBatteryNow() {
+        int prev = batteryPct;
+        int liveCap = -1;
+        if (batteryManager != null) {
             try {
                 int cap = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
                 if (cap >= 0 && cap <= 100) {
-                    batteryPct = cap;
+                    liveCap = cap;
                 }
             } catch (Throwable ignored) {}
         }
+        if (liveCap >= 0) {
+            batteryPct = liveCap;
+            return batteryPct != prev;
+        }
+        try {
+            Intent sticky = appCtx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (sticky != null) {
+                return parseBatteryIntent(sticky);
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     private boolean parseBatteryIntent(Intent intent) {
         if (intent == null) return false;
+        int prev = batteryPct;
+        // Prefer exact fuel-gauge integer capacity when present so percentage matches status bar 1:1
+        if (batteryManager != null) {
+            try {
+                int cap = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                if (cap >= 0 && cap <= 100) {
+                    batteryPct = cap;
+                    return batteryPct != prev;
+                }
+            } catch (Throwable ignored) {}
+        }
         int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
         int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
         if (level >= 0 && scale > 0) {
-            int pct = Math.max(0, Math.min(100, Math.round((level * 100f) / scale)));
-            boolean changed = (pct != batteryPct);
+            int pct = Math.max(0, Math.min(100, (level * 100) / scale));
             batteryPct = pct;
-            return changed;
+            return batteryPct != prev;
         }
         return false;
     }

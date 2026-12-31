@@ -180,7 +180,12 @@ public final class OverVolumeController {
         unregisterSafetyReceiver();
         boostPct = 0;
         applyBoostAudio(eqHelperRef, 100);
+        releaseLoudnessEnhancer();
+    }
+
+    private void releaseLoudnessEnhancer() {
         if (loudnessEnhancer != null) {
+            try { loudnessEnhancer.setTargetGain(0); } catch (Throwable ignored) {}
             try { loudnessEnhancer.setEnabled(false); } catch (Throwable ignored) {}
             try { loudnessEnhancer.release(); } catch (Throwable ignored) {}
             loudnessEnhancer = null;
@@ -201,24 +206,15 @@ public final class OverVolumeController {
         }
 
         if (appliedViaDp) {
-            // Ensure LoudnessEnhancer is disabled so boost is never double-applied
-            if (loudnessEnhancer != null) {
-                try {
-                    loudnessEnhancer.setTargetGain(0);
-                    loudnessEnhancer.setEnabled(false);
-                } catch (Throwable ignored) {}
-            }
+            // Ensure LoudnessEnhancer is fully released so boost is never double-applied or holding session 0
+            releaseLoudnessEnhancer();
             return;
         }
 
-        // Universal Android 7.1-16 fallback: LoudnessEnhancer on global output mix (session 0)
+        // Universal Android 7.1-16 fallback: LoudnessEnhancer on global output mix ONLY when > 100% volume!
+        // At 0..100% volume, release completely so external/system DSPs are 100% untouched.
         if (gainDb <= 0.05f) {
-            if (loudnessEnhancer != null) {
-                try {
-                    loudnessEnhancer.setTargetGain(0);
-                    loudnessEnhancer.setEnabled(false);
-                } catch (Throwable ignored) {}
-            }
+            releaseLoudnessEnhancer();
             return;
         }
         try {

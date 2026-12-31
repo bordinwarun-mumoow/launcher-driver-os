@@ -20,8 +20,12 @@ import java.util.Locale;
 public class CarBootWakeReceiver extends BroadcastReceiver {
 
     public static final String EXTRA_ACC_WAKE = "com.rustcar.launcher.EXTRA_ACC_WAKE";
+    public static final String EXTRA_BT_BG_WARMUP = "com.rustcar.launcher.EXTRA_BT_BG_WARMUP";
     public static final String PREFS = "car_boot_wake";
     public static final String KEY_MCU_STATE = "mcu_state";
+    public static final String KEY_KEEP_BT_AUDIO_BG = "keep_bt_audio_bg";
+    public static final String KEY_CACHED_BT_MUSIC_PKG = "cached_bt_music_pkg";
+    public static final String KEY_CACHED_BT_PHONE_PKG = "cached_bt_phone_pkg";
 
     public static final String ACTION_NWD_MCU_STATE = "com.nwd.action.ACTION_MCU_STATE_CHANGE";
     public static final String ACTION_NWD_BG_MEDIA = "com.nwd.ACTION_BACKGROUND_MEDIA_PLAY";
@@ -30,6 +34,8 @@ public class CarBootWakeReceiver extends BroadcastReceiver {
     public static final String ACTION_NWD_OS_WAKE_UP = "com.nwd.ACTION_OS_WAKE_UP";
     public static final String ACTION_NWD_INIT_FINISH = "com.android.action.ACTION_INIT_FINISH";
     public static final String ACTION_NWD_KEY_VALUE = "com.nwd.action.ACTION_KEY_VALUE";
+    public static final String ACTION_JANCAR_ACC = "com.jancar.services.action.acc";
+    public static final String ACTION_JANCAR_WAKE = "com.jancar.services.action.notify_wake_up";
     private static final byte NWD_KEY_HOME = 20;
 
     @Override
@@ -53,18 +59,36 @@ public class CarBootWakeReceiver extends BroadcastReceiver {
             return;
         }
 
+        if (ACTION_JANCAR_ACC.equals(act)) {
+            boolean accOn = intent.getBooleanExtra("acc", true);
+            if (accOn) {
+                BtAudioKeepAliveService.pokeFromBootOrAcc(appCtx, false);
+                launchAndFollowUp(appCtx, false);
+            } else {
+                BtAudioKeepAliveService.onExternalAccOrScreenOff();
+            }
+            return;
+        }
+        if (ACTION_JANCAR_WAKE.equals(act)) {
+            BtAudioKeepAliveService.pokeFromBootOrAcc(appCtx, false);
+            launchAndFollowUp(appCtx, false);
+            return;
+        }
+
         boolean isNwdWake = ACTION_NWD_AUTO_WAKE_STATE.equals(act)
                 || ACTION_NWD_SYS_AUTO_WAKEUP.equals(act)
                 || ACTION_NWD_OS_WAKE_UP.equals(act)
                 || ACTION_NWD_INIT_FINISH.equals(act)
                 || ACTION_NWD_BG_MEDIA.equals(act);
 
-        boolean isBootOrAcc = Intent.ACTION_BOOT_COMPLETED.equals(act)
+        boolean isColdBoot = Intent.ACTION_BOOT_COMPLETED.equals(act)
                 || Intent.ACTION_LOCKED_BOOT_COMPLETED.equals(act)
                 || "android.intent.action.QUICKBOOT_POWERON".equals(act)
                 || "com.htc.intent.action.QUICKBOOT_POWERON".equals(act)
                 || "android.intent.action.ACTION_BOOT_IPO".equals(act)
-                || "autochips.intent.action.QB_POWERON".equals(act)
+                || "autochips.intent.action.QB_POWERON".equals(act);
+
+        boolean isBootOrAcc = isColdBoot
                 || low.contains("acc_on")
                 || low.contains("acc.on")
                 || low.endsWith(".accon");
@@ -74,6 +98,7 @@ public class CarBootWakeReceiver extends BroadcastReceiver {
                 appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                         .edit().putInt(KEY_MCU_STATE, 1).apply();
             }
+            BtAudioKeepAliveService.pokeFromBootOrAcc(appCtx, isColdBoot);
             launchAndFollowUp(appCtx, isNwdWake);
         }
     }
@@ -147,6 +172,7 @@ public class CarBootWakeReceiver extends BroadcastReceiver {
                     | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                     | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
             home.putExtra(EXTRA_ACC_WAKE, true);
+            home.putExtra(EXTRA_BT_BG_WARMUP, true);
             appCtx.startActivity(home);
             launchedDirect = true;
         } catch (Throwable ignored) {}

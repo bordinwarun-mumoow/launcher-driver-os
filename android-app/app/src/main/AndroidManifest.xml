@@ -28,15 +28,20 @@
     <!-- System EQ / AudioEffect control -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 
-    <!-- Package discovery for Android 11+ (API 30+) Home Launcher & GitHub OTA self-update -->
+    <!-- Package discovery for Android 11+ (API 30+) Home Launcher, Recent Apps & GitHub OTA self-update -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+    <uses-permission android:name="android.permission.REORDER_TASKS" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
 
-    <!-- Gallery wallpaper reading on Android 7.1–12 & Android 13+ -->
+    <!-- Gallery image & live wallpaper video reading on Android 7.1–12 & Android 13+ -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
 
     <!-- Mark hardware features optional so quirky OEM Android 7.1+ head unit ROMs never block install -->
+    <uses-feature android:glEsVersion="0x00020000" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
     <uses-feature android:name="android.hardware.location" android:required="false" />
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
@@ -59,10 +64,65 @@
         <intent>
             <action android:name="com.bt.ACTION_START_SERVICE" />
         </intent>
+        <intent>
+            <action android:name="com.jancar.services.action.audio" />
+        </intent>
+        <intent>
+            <action android:name="com.jancar.services.action.voice" />
+        </intent>
+        <intent>
+            <action android:name="com.jancar.services.action.system" />
+        </intent>
+        <intent>
+            <action android:name="com.jancar.services.action.car" />
+        </intent>
+        <intent>
+            <action android:name="com.jancar.services.action.media" />
+        </intent>
+        <intent>
+            <action android:name="com.jancar.btservice.action.bluetooth" />
+        </intent>
+        <intent>
+            <action android:name="com.android.systemui.recents.TOGGLE_RECENTS" />
+        </intent>
         <package android:name="com.bt.bc03" />
         <package android:name="com.nwd.android.phone" />
         <package android:name="com.nwd.bt.music" />
         <package android:name="com.nwd.setting.service" />
+        <package android:name="com.jancar.services" />
+        <package android:name="com.jancar.btservice" />
+        <package android:name="com.jancar.btmusic" />
+        <package android:name="com.jancar.btphone" />
+        <package android:name="com.jancar.settings" />
+        <package android:name="com.jancar.audiosettings" />
+        <package android:name="com.jancar.launcher" />
+        <package android:name="com.ts.MainUI" />
+        <package android:name="com.ts.bt" />
+        <package android:name="com.ts.btmusic" />
+        <package android:name="com.syu.bt" />
+        <package android:name="com.syu.btmusic" />
+        <package android:name="com.syu.btav" />
+        <package android:name="com.syu.ms" />
+        <package android:name="com.xyauto.bt" />
+        <package android:name="com.xyauto.btmusic" />
+        <package android:name="com.goodocom.gocsdk" />
+        <package android:name="com.goodocom.gocsdkfinal" />
+        <package android:name="com.autochips.bluetooth" />
+        <package android:name="com.atc.bt" />
+        <package android:name="com.qf.bt" />
+        <package android:name="com.qf.btmusic" />
+        <package android:name="com.microntek.btmusic" />
+        <package android:name="com.hct.bt" />
+        <package android:name="com.hct.btmusic" />
+        <package android:name="com.bt.btapp" />
+        <package android:name="com.car.bt" />
+        <package android:name="com.car.btmusic" />
+        <package android:name="com.hzbhd.bt" />
+        <package android:name="com.tw.bt" />
+        <package android:name="com.winca.bt" />
+        <package android:name="com.szchoiceway.bt" />
+        <package android:name="com.android.systemui" />
+        <package android:name="com.android.launcher3" />
     </queries>
 
     <application
@@ -118,6 +178,11 @@
                 android:resource="@xml/car_accessibility_service" />
         </service>
 
+        <!-- Keeps OEM Bluetooth Audio services alive in background across Boot & ACC cycles (Car Stereo Edition) -->
+        <service
+            android:name=".BtAudioKeepAliveService"
+            android:exported="false" />
+
         <!-- Returns cleanly to DriveOS Home Page 1 on boot and ACC OFF -> ACC ON wake -->
         <receiver
             android:name=".CarBootWakeReceiver"
@@ -125,6 +190,7 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="android.intent.action.ACTION_BOOT_IPO" />
@@ -144,7 +210,11 @@
                 <action android:name="com.tw.acc.on" />
                 <action android:name="com.hct.acc.on" />
                 <action android:name="com.xyauto.acc.on" />
+                <action android:name="com.ts.MainUI.ACC_ON" />
+                <action android:name="com.autochips.acc.on" />
                 <action android:name="com.android.ecar.recv.action.ACC_ON" />
+                <action android:name="com.jancar.services.action.acc" />
+                <action android:name="com.jancar.services.action.notify_wake_up" />
             </intent-filter>
         </receiver>
 

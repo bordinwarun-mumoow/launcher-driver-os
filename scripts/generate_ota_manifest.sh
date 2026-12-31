@@ -3,15 +3,15 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_SLUG="${OTA_REPO_SLUG:-aos2458/launcher-driver-os}"
-RELEASE_TAG="${OTA_RELEASE_TAG:-v1.3.4.h7}"
+RELEASE_TAG="${OTA_RELEASE_TAG:-v1.3.H16}"
 LAUNCHER_APK="${1:-$ROOT_DIR/DriveOS-Launcher-CarStereo-v1.3-android7.1+.apk}"
 STANDARD_APK="${2:-$ROOT_DIR/DriveOS-Launcher-Standard-v1.3-android7.1+.apk}"
 BRIDGE_APK="${3:-$ROOT_DIR/DriveOS-Phone-Bridge-v1.3-android7.1+.apk}"
 OUT_JSON="${4:-$ROOT_DIR/ota.json}"
 
-LAUNCHER_CHANGELOG="${OTA_LAUNCHER_CHANGELOG:-v1.3.4.h7 hotfix (เฉพาะเวอร์ชันจอ Android ติดรถ): ดึงชื่ออุปกรณ์ที่เชื่อมต่อตรงจากแอพ Bluetooth ของตัวจอ (com.bt.bc03 BTFeature + รายการจับคู่ Paired Records + OEM Broadcasts/Settings/Notifications/AudioManager) โดยไม่ต้องพึ่งแอพแยก Phone Bridge}"
-STANDARD_CHANGELOG="${OTA_STANDARD_CHANGELOG:-v1.3.4.h6 hotfix: เพิ่มขนาดปุ่มเลือกรูปวอลเปเปอร์จาก Gallery (+ Gallery ในหน้า General ใหญ่ขึ้น ~3.5 เท่า และการ์ด Custom Gallery Wallpaper ในหน้า Display สูงขึ้น) ให้กดง่ายบนจอสัมผัสทุกขนาด}"
-BRIDGE_CHANGELOG="${OTA_BRIDGE_CHANGELOG:-รองรับอัปเดต OTA ผ่าน GitHub ในตัวแอพ (ตรวจ SHA-256 + อัปเดตทับได้ทันที)}"
+LAUNCHER_CHANGELOG="${OTA_LAUNCHER_CHANGELOG:-v1.3.H16 (Car Stereo Edition): แก้ 5 บั๊กสำคัญพร้อมกัน — (1) แก้รูปปกอัลบั้มไม่ขึ้นในแอพสตรีมมิ่ง: รองรับ redirect ข้าม http/https + TLS fallback + retry โหลดปกอัตโนมัติ (+0.9s/+2.2s) + คัดกรองปกตามชื่อเพลงไม่ให้ค้างปกเก่า (2) แก้แถบเวลาเพลงเลื่อนไม่ตรง/ค้างจบเพลง: เพิ่มตัวจับ timestamp เก่าข้ามเพลง + รีเซ็ตเวลา 0:00 ตอนเปลี่ยนเพลง + Seek Grace 2.2 วินาทีไม่เด้งกลับ + อัปเดตทุก 500ms (3) สภาพอากาศ Realtime: ซิงค์อัตโนมัติทุก 5 นาที และอัปเดตทันทีเมื่อขับเคลื่อนย้ายตำแหน่งเกิน 2 กม. (หยุดเมื่อดับเครื่อง/ปิดจอ) (4) แบตเตอรี่ตรงและ Realtime: ยกสิทธิ์ค่าแบตละเอียด 1% (Phone Bridge / +BIEV / BLE GATT) เหนือค่าหยาบ HFP + รีเฟรชสดทุก 8 วิ (5) แก้ GPS ความเร็วค้างเลข 5 ตอนจอด: ปลด minDistance เป็น 0m + แยก GPS จาก Network + กรอง Doppler/ระยะเคลื่อนที่ความเร็วต่ำ + Watchdog 3 วินาทีลง 0 ทันทีเมื่อหยุดนิ่ง}"
+STANDARD_CHANGELOG="${OTA_STANDARD_CHANGELOG:-v1.3.H16 (Standard Android Edition): แก้ 5 บั๊กสำคัญพร้อมกัน — (1) แก้รูปปกอัลบั้มไม่ขึ้นในแอพสตรีมมิ่ง (Spotify, YouTube Music, Apple Music, JOOX ฯลฯ): รองรับ redirect ข้าม http/https + retry โหลดปกอัตโนมัติ + ตรงชื่อเพลง (2) แก้แถบเวลาเพลงเลื่อนไม่ตรง/ค้างจบเพลง: ตรวจจับ timestamp เก่าข้ามเพลง + Seek Grace 2.2 วินาที + อัปเดตทุก 500ms (3) สภาพอากาศ Realtime: อัปเดตทุก 5 นาที และอัปเดตทันทีเมื่อขับย้ายตำแหน่งเกิน 2 กม. (4) แบตเตอรี่ตรงและ Realtime 100%: อ่านค่าตรงจาก BatteryManager.BATTERY_PROPERTY_CAPACITY ตรงแถบสถานะ Android + รีเฟรชสดทุก 5 วิ (5) แก้ GPS ความเร็วค้างเลข 5 ตอนจอด: minDistance=0m + แยก GPS จาก Network + กรองสัญญาณรบกวนความเร็วต่ำ + Watchdog 3 วินาทีลง 0 ทันทีเมื่อหยุดนิ่ง}"
+BRIDGE_CHANGELOG="${OTA_BRIDGE_CHANGELOG:-v1.3.H16: อ่านแบตตรงจาก BatteryManager.BATTERY_PROPERTY_CAPACITY 1:1 กับแถบสถานะมือถือ + ส่งข้อมูลไวขึ้น (150ms debounce / 12s keepalive) เพื่อแสดงแบต Realtime บนจอติดรถ}"
 
 ANDROID_SDK="${ANDROID_HOME:-/opt/android-sdk}"
 AAPT2="$ANDROID_SDK/build-tools/35.0.0/aapt2"
