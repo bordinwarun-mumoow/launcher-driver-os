@@ -43,6 +43,12 @@ public final class InlineMapPanel extends FrameLayout {
     public interface Host {
         /** Opens the full map app; uri is a link to pass on, or null. */
         void openMapApp(Uri uri);
+
+        /** Brings back the map app's window that belongs over this panel. */
+        void showMapWindow();
+
+        /** The person closed the panel, so the window should not come back by itself. */
+        void onMapWindowClosed();
     }
 
     private final Host host;
@@ -50,6 +56,7 @@ public final class InlineMapPanel extends FrameLayout {
     private final TextView closeBtn;
     private WebView web;
     private boolean open;
+    private boolean behindWindow;
     private boolean pageVisible;
     private boolean hostResumed = true;
     private boolean webRunning;
@@ -75,12 +82,18 @@ public final class InlineMapPanel extends FrameLayout {
         int pad = Math.round(24 * context.getResources().getDisplayMetrics().density);
         message.setPadding(pad, pad, pad, pad);
         message.setVisibility(GONE);
-        message.setOnClickListener(v -> reload());
+        message.setOnClickListener(v -> {
+            if (behindWindow) host.showMapWindow(); else reload();
+        });
         addView(message, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
         closeBtn = chip(context, "\u2715");
         closeBtn.setContentDescription("Close map");
-        closeBtn.setOnClickListener(v -> close());
+        closeBtn.setOnClickListener(v -> {
+            boolean window = behindWindow;
+            close();
+            if (window) host.onMapWindowClosed();
+        });
         addView(closeBtn);
     }
 
@@ -141,8 +154,18 @@ public final class InlineMapPanel extends FrameLayout {
         return true;
     }
 
+    /** Plain background behind the map app's window, so the page's own controls don't show around it. */
+    public void showBehindWindow() {
+        close();
+        behindWindow = true;
+        message.setText("Tap to show the map");
+        message.setVisibility(VISIBLE);
+        apply();
+    }
+
     public void close() {
         open = false;
+        behindWindow = false;
         destroyWebView();
         message.setVisibility(GONE);
         apply();
@@ -187,7 +210,7 @@ public final class InlineMapPanel extends FrameLayout {
     }
 
     private void apply() {
-        boolean show = open && pageVisible;
+        boolean show = (open || behindWindow) && pageVisible;
         setVisibility(show ? VISIBLE : GONE);
         boolean run = show && hostResumed;
         if (web != null && run != webRunning) {

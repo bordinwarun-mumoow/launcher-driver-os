@@ -195,7 +195,23 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(launcherView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        inlineMap = new InlineMapPanel(this, uri -> systemBridge.openGoogleMaps(uri));
+        inlineMap = new InlineMapPanel(this, new InlineMapPanel.Host() {
+            @Override
+            public void openMapApp(android.net.Uri uri) {
+                systemBridge.openGoogleMaps(uri);
+            }
+
+            @Override
+            public void showMapWindow() {
+                if (mapWindowPkg != null) openMapWindow(mapWindowPkg);
+            }
+
+            @Override
+            public void onMapWindowClosed() {
+                hideMapWindow();
+                mapWindowPkg = null;
+            }
+        });
         root.addView(inlineMap, new FrameLayout.LayoutParams(0, 0));
         launcherView.setInlineMap(inlineMap, this::onMapPageVisible);
         root.addView(recentAppsOverlay, new FrameLayout.LayoutParams(
@@ -284,6 +300,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
         if (mapWindowPkg != null && SystemClock.uptimeMillis() - mapWindowOpenedAt < 5000L) {
             // Covered right after opening: Android reused a full-screen map that was already running
             mapWindowPkg = null;
+            if (inlineMap != null) inlineMap.close();
             Toast.makeText(this, "The map was already open full screen. Force stop it in Settings > Apps, then "
                     + "press Launch Map again", Toast.LENGTH_LONG).show();
         }
@@ -784,7 +801,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
                 // The real app in a window on Page 3 where Android allows it, as only the app can navigate.
                 // Otherwise Google Maps falls back to its website there, and other map apps open full screen.
                 if (openMapWindow(arg)) {
-                    if (inlineMap != null) inlineMap.close();
+                    if (inlineMap != null) inlineMap.showBehindWindow();
                 } else {
                     if (!mapWindowHintShown && !systemBridge.canOpenAppWindow()) {
                         mapWindowHintShown = true;
