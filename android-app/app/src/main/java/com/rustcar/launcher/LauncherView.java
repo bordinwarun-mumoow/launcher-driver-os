@@ -77,6 +77,8 @@ public final class LauncherView extends View {
 
     // Pre-allocated JNI transfer buffers (0 allocations per frame)
     private final float[] rects = new float[468];
+    private InlineMapPanel inlineMap;
+    private long inlineMapState = -1L;
     private final float[] fState = new float[16];
     private final int[] iState = new int[74];
     private final float[] settingsItems = new float[240];
@@ -223,6 +225,29 @@ public final class LauncherView extends View {
             logoOpts.inScaled = false;
             brandLogoBitmap = BitmapFactory.decodeResource(context.getResources(), R.drawable.brand_logo, logoOpts);
         } catch (Throwable ignored) {}
+    }
+
+    public void setInlineMap(InlineMapPanel panel) {
+        inlineMap = panel;
+    }
+
+    /** Keeps the map panel on the Page 3 card. Posted, as view changes are not allowed while drawing. */
+    private void updateInlineMap(boolean blackout) {
+        InlineMapPanel panel = inlineMap;
+        if (panel == null) return;
+        boolean visible = !blackout && iState[1] == 0 && Math.abs(fState[0] - 2f) < 0.01f;
+        int speed = Math.round(fState[3]);
+        int left = Math.round(rects[264]), top = Math.round(rects[265]);
+        int width = Math.round(rects[266]), height = Math.round(rects[267]);
+        long state = ((((((visible ? 1L : 0L) * 1000 + speed) * 10000 + left) * 10000 + top) * 10000 + width)) * 10000
+                + height;
+        if (state == inlineMapState) return;
+        inlineMapState = state;
+        post(() -> {
+            panel.setBounds(left, top, width, height);
+            panel.setPageVisible(visible);
+            panel.setSpeed(speed);
+        });
     }
 
     @Override
@@ -694,6 +719,7 @@ public final class LauncherView extends View {
         if (w <= 0 || h <= 0) return;
 
         // Display Blackout / Screen Off mode: pure #000000 with zero UI overdraw (tap anywhere to wake)
+        updateInlineMap(iState[32] == 1);
         if (iState[32] == 1) {
             canvas.drawColor(Color.BLACK);
             return;

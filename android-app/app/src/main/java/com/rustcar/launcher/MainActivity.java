@@ -44,6 +44,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
 
     private LauncherView launcherView;
     private RecentAppsOverlay recentAppsOverlay;
+    private InlineMapPanel inlineMap;
     private LiveWallpaperHost liveWallpaperHost;
     private WallpaperProfileManager.Profile wallpaperProfile;
     private int liveWallpaperResPreset = WallpaperProfileManager.RES_AUTO;
@@ -189,6 +190,9 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(launcherView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        inlineMap = new InlineMapPanel(this, uri -> systemBridge.openGoogleMaps(uri));
+        root.addView(inlineMap, new FrameLayout.LayoutParams(0, 0));
+        launcherView.setInlineMap(inlineMap);
         root.addView(recentAppsOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
@@ -241,6 +245,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
         if (liveWallpaperHost != null) {
             liveWallpaperHost.onHostResume();
         }
+        if (inlineMap != null) inlineMap.onHostResume();
         if (systemBridge != null) {
             systemBridge.resume();
             systemBridge.onActivityResumedOta(this);
@@ -257,6 +262,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
     @Override
     protected void onPause() {
         super.onPause();
+        if (inlineMap != null) inlineMap.onHostPause();
         handler.removeCallbacks(clockTicker);
         if (liveWallpaperHost != null) {
             liveWallpaperHost.onHostPause();
@@ -277,6 +283,9 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        if (inlineMap != null && level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            inlineMap.onLowMemory();
+        }
         if (liveWallpaperHost != null
                 && (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
                 || level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE)) {
@@ -296,6 +305,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
         if (liveWallpaperHost != null) {
             liveWallpaperHost.onHostDestroy();
         }
+        if (inlineMap != null) inlineMap.onHostDestroy();
         if (systemBridge != null) {
             systemBridge.destroy();
         }
@@ -322,6 +332,7 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
             recentAppsOverlay.hide(true);
             return;
         }
+        if (inlineMap != null && inlineMap.handleBack()) return;
         // Handled by Rust: closes overlays / edit mode / returns to Page 1
         NativeBridge.nativeOnBackPressed();
         if (launcherView != null) {
@@ -731,7 +742,11 @@ public class MainActivity extends Activity implements SystemBridge.UpdateListene
                 systemBridge.launchDspApp(arg);
                 break;
             case NativeBridge.ACTION_LAUNCH_MAP:
-                systemBridge.launchMapApp(arg);
+                // Google Maps opens inside Page 3; another chosen map app still opens as an app
+                if (!(arg.isEmpty() || InlineMapPanel.GOOGLE_MAPS_PKG.equals(arg))
+                        || inlineMap == null || !systemBridge.openInlineMap(inlineMap)) {
+                    systemBridge.launchMapApp(arg);
+                }
                 break;
             case NativeBridge.ACTION_LAUNCH_VOICE:
                 systemBridge.launchVoice(arg);

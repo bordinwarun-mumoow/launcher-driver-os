@@ -2095,6 +2095,27 @@ public final class SystemBridge {
         return false;
     }
 
+    /** Shows the map inside the launcher, centred on the last known position. */
+    public boolean openInlineMap(InlineMapPanel panel) {
+        clearAccWakeGuard();
+        return panel.open(lastLat, lastLon, hasGpsCoords);
+    }
+
+    /** Opens the Google Maps app, at the given link if there is one. */
+    public void openGoogleMaps(Uri uri) {
+        clearAccWakeGuard();
+        if (uri != null) {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, uri);
+                i.setPackage(InlineMapPanel.GOOGLE_MAPS_PKG);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                appCtx.startActivity(i);
+                return;
+            } catch (Throwable ignored) {}
+        }
+        launchMapApp(InlineMapPanel.GOOGLE_MAPS_PKG);
+    }
+
     public boolean launchMapApp(String mapPkg) {
         clearAccWakeGuard();
         if (mapPkg != null && !mapPkg.isEmpty() && launchPackage(mapPkg)) {
